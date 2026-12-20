@@ -89,6 +89,136 @@ class TestConfigStore(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.save_private_key("valid", "not-a-pem")
 
+    def test_resolve_admin_key_priority_and_home_exposure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home_root = Path(td) / "df-home"
+            sealed_root = Path(td) / "etc-df"
+            explicit_key = Path(td) / "explicit.pem"
+            priv, _ = _generate_rsa_keypair(Path(td))
+            pem = priv.read_text(encoding="utf-8")
+            explicit_key.write_text(pem, encoding="utf-8")
+
+            store = ConfigStore(home_root, admin_root=sealed_root)
+            self.assertEqual(store.resolve_admin_key_path("acme"), (None, "missing"))
+            self.assertFalse(store.is_admin_key_exposed_in_home("acme"))
+
+            # Unsealed key in $HOME is flagged as exposed
+            store.save_admin_private_key("acme", pem)
+            self.assertTrue(store.is_admin_key_exposed_in_home("acme"))
+            self.assertEqual(
+                store.resolve_admin_key_path("acme"),
+                (store.admin_key_path("acme"), "home_unsealed"),
+            )
+
+            # Sealed key in admin_root takes precedence over $HOME
+            sealed_path = store.sealed_admin_key_path("acme")
+            sealed_path.parent.mkdir(parents=True, exist_ok=True)
+            sealed_path.write_text(pem, encoding="utf-8")
+            self.assertEqual(store.resolve_admin_key_path("acme"), (sealed_path, "sealed"))
+
+            # Explicit path takes highest precedence
+            self.assertEqual(
+                store.resolve_admin_key_path("acme", explicit_path=explicit_key),
+                (explicit_key, "explicit"),
+            )
+
+            # Removing $HOME copy clears exposure flag
+            store.admin_key_path("acme").unlink()
+            self.assertFalse(store.is_admin_key_exposed_in_home("acme"))
+
+    def test_wizard_reports_sealed_admin_key_without_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home_root = Path(td) / "df-home"
+            sealed_root = Path(td) / "etc-df"
+            sealed_dir = sealed_root / "companies" / "acme"
+            sealed_dir.mkdir(parents=True, exist_ok=True)
+            (sealed_dir / "owner-provisioner.pem").write_text("PRIVATE KEY\n", encoding="utf-8")
+            os.chmod(sealed_root, 0o000)
+            try:
+                store = ConfigStore(home_root, admin_root=sealed_root)
+                store.save_profile(
+                    CompanyProfile(
+                        slug="acme",
+                        owner="acme",
+                        admin_app_id=888,
+                        admin_installation_id=999,
+                        admin_key_sealed=True,
+                    )
+                )
+                wiz_srv, wiz_state = create_server(store, port=0)
+                try:
+                    companies = wiz_state.serialize_companies()
+                    self.assertEqual(len(companies), 1)
+                    self.assertEqual(companies[0]["admin_key_status"], "sealed")
+                    self.assertFalse(companies[0]["admin_key_exposed_in_home"])
+                finally:
+                    wiz_srv.server_close()
+            finally:
+                os.chmod(sealed_root, 0o700)
+
+    def test_doctor_cli_flags_home_admin_key_and_passes_when_sealed(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from dark_factory.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as td:
+            home_root = Path(td) / "df-home"
+            sealed_root = Path(td) / "etc-df"
+            priv, _ = _generate_rsa_keypair(Path(td))
+            pem = priv.read_text(encoding="utf-8")
+
+            store = ConfigStore(home_root, admin_root=sealed_root)
+            store.save_profile(
+                CompanyProfile(
+                    slug="wasla-demo",
+                    owner="wasla-demo",
+                    app_id=101,
+                    installation_id=202,
+                    admin_app_id=303,
+                    admin_installation_id=404,
+                )
+            )
+            store.save_admin_private_key("wasla-demo", pem)
+
+            old_home = os.environ.get("DARK_FACTORY_HOME")
+            old_admin = os.environ.get("DARK_FACTORY_ADMIN_ROOT")
+            os.environ["DARK_FACTORY_HOME"] = str(home_root)
+            os.environ["DARK_FACTORY_ADMIN_ROOT"] = str(sealed_root)
+            try:
+                # 1. Exposed in $HOME -> doctor fails (exit 1)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["doctor", "--company", "wasla-demo", "--json"])
+                self.assertEqual(rc, 1, buf.getvalue())
+                report = json.loads(buf.getvalue())
+                self.assertFalse(report["passed"])
+
+                # 2. Sealed in admin_root & removed from $HOME -> doctor passes (exit 0)
+                sealed_path = store.sealed_admin_key_path("wasla-demo")
+                sealed_path.parent.mkdir(parents=True, exist_ok=True)
+                sealed_path.write_text(pem, encoding="utf-8")
+                os.chmod(sealed_path, 0o400)
+                store.admin_key_path("wasla-demo").unlink()
+                prof = store.load_profile("wasla-demo")
+                prof.admin_key_sealed = True
+                store.save_profile(prof)
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = cli_main(["doctor", "--company", "wasla-demo", "--json"])
+                self.assertEqual(rc2, 0, buf2.getvalue())
+                report2 = json.loads(buf2.getvalue())
+                self.assertTrue(report2["passed"])
+            finally:
+                if old_home is None:
+                    os.environ.pop("DARK_FACTORY_HOME", None)
+                else:
+                    os.environ["DARK_FACTORY_HOME"] = old_home
+                if old_admin is None:
+                    os.environ.pop("DARK_FACTORY_ADMIN_ROOT", None)
+                else:
+                    os.environ["DARK_FACTORY_ADMIN_ROOT"] = old_admin
+
 
 class TestGitHubAppCryptoAndManifest(unittest.TestCase):
     def test_rs256_jwt_verifies_with_openssl(self) -> None:
@@ -224,6 +354,27 @@ class TestOnboardScaffold(unittest.TestCase):
         self.assertEqual(parsed_policy["version"], 1)
         self.assertIn("verdict", parsed_policy)
         self.assertIn("actionlint", parsed_policy)
+
+    def test_build_scaffold_rejects_floating_central_gate_ref(self) -> None:
+        for bad_ref in (None, "", "main", "v1", "deadbeef"):
+            with self.assertRaises(ValueError, msg=f"Should reject floating ref {bad_ref!r}"):
+                build_scaffold_files(
+                    repo="wasla-demo/api",
+                    tier="2",
+                    codeowners=["@wasla-demo"],
+                    central_gate_repo="wasla-demo/platform-gates",
+                    central_gate_ref=bad_ref,
+                )
+
+    def test_lockdown_script_enforces_at_least_one_approval(self) -> None:
+        files = build_scaffold_files(
+            repo="wasla-demo/api",
+            tier="2",
+            codeowners=["@wasla-demo", "@qbizns"],
+        )
+        script = files["scripts/lockdown-repo.sh"]
+        self.assertIn('"required_approving_review_count": 1', script)
+        self.assertNotIn('"required_approving_review_count": 0', script)
 
 
 class TestWizardEndToEnd(unittest.TestCase):
@@ -468,6 +619,7 @@ class TestWizardEndToEnd(unittest.TestCase):
             gates_sha = "dbd229402c337bca8dedf228c9074749bf9325e8"
             recorded_puts: list[str] = []
             applied_protection: dict = {}
+            fork_pr_policy: dict = {"approval_policy": "first_time_contributors"}
             committed_contents: dict[str, str] = {}
 
             class MockProvisionGitHub(BaseHTTPRequestHandler):
@@ -570,6 +722,9 @@ class TestWizardEndToEnd(unittest.TestCase):
                             },
                         )
                         return
+                    if self.path == "/repos/wasla-demo/new-site/actions/permissions/fork-pr-contributor-approval":
+                        self._reply(200, fork_pr_policy)
+                        return
                     if self.path == "/repos/wasla-demo/new-site/branches/main":
                         self._reply(
                             200,
@@ -604,6 +759,11 @@ class TestWizardEndToEnd(unittest.TestCase):
                         applied_protection.clear()
                         applied_protection.update(body)
                         self._reply(200, applied_protection)
+                        return
+                    if self.path == "/repos/wasla-demo/new-site/actions/permissions/fork-pr-contributor-approval":
+                        fork_pr_policy.clear()
+                        fork_pr_policy.update(body)
+                        self._reply(204)
                         return
                     if self.path in (
                         "/repos/wasla-demo/new-site/vulnerability-alerts",
@@ -699,6 +859,16 @@ class TestWizardEndToEnd(unittest.TestCase):
                 self.assertEqual(
                     len(applied_protection["required_status_checks"]["contexts"]), 5
                 )
+                self.assertEqual(
+                    applied_protection["required_pull_request_reviews"]["required_approving_review_count"],
+                    1,
+                    "CODEOWNERS is inert unless required_approving_review_count >= 1",
+                )
+                self.assertIn(
+                    "/repos/wasla-demo/new-site/actions/permissions/fork-pr-contributor-approval",
+                    recorded_puts,
+                    "Provisioner must lock fork PR contributor approval to all_external_contributors",
+                )
 
                 # 5. Verify fixed Tier 3 audit passes 100% against central platform-gates checks
                 audit_rep = audit_repository(
@@ -708,6 +878,19 @@ class TestWizardEndToEnd(unittest.TestCase):
                     api_base=f"http://127.0.0.1:{gh_port}",
                 )
                 self.assertEqual(audit_rep.score, audit_rep.total, audit_rep.to_dict())
+                # Also verify audit FAILS when approvals=0 (inert CODEOWNERS)
+                applied_protection["required_pull_request_reviews"]["required_approving_review_count"] = 0
+                bad_audit = audit_repository(
+                    repo="wasla-demo/new-site",
+                    token="ghs_adminmocktoken987654",
+                    tier="3",
+                    api_base=f"http://127.0.0.1:{gh_port}",
+                )
+                self.assertLess(bad_audit.score, bad_audit.total, bad_audit.to_dict())
+                self.assertTrue(
+                    any(i.id == "codeowner-enforcement" and i.status == "fail" for i in bad_audit.items),
+                    bad_audit.to_dict(),
+                )
             finally:
                 wiz_srv.shutdown()
                 wiz_srv.server_close()

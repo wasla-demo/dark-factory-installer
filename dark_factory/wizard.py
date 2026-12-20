@@ -32,7 +32,7 @@ from .github_app import (
 )
 from .onboard import TIERS, audit_repository, build_scaffold_files, write_scaffold_to_directory
 from .proof import run_security_proof
-from .provision import provision_repository
+from .provision import provision_repository, resolve_central_gate_sha
 
 TEMPLATE_PATH = Path(__file__).parent / "templates" / "wizard.html"
 
@@ -124,8 +124,13 @@ class WizardState:
         self, slug: str, installation_id: int | None = None
     ) -> CompanyProfile:
         profile = self.store.load_profile(slug)
-        key_path = self.store.admin_key_path(slug)
-        if not profile.admin_app_id or not key_path.is_file():
+        key_path, loc = self.store.resolve_admin_key_path(slug)
+        if loc == "sealed_unreadable":
+            raise RuntimeError(
+                f"Owner Provisioner key for {slug!r} is sealed under {self.store.sealed_admin_key_path(slug)}. "
+                "Run `sudo ./dark-factory provision ...` from the terminal."
+            )
+        if not profile.admin_app_id or key_path is None:
             raise RuntimeError(
                 f"Company {slug!r} does not have a registered Owner Provisioner App + key yet."
             )
@@ -177,6 +182,9 @@ class WizardState:
                 else None
             )
             d["has_admin_private_key"] = self.store.has_admin_private_key(p.slug)
+            d["admin_key_status"] = self.store.admin_key_status(p.slug)
+            d["admin_key_exposed_in_home"] = self.store.is_admin_key_exposed_in_home(p.slug)
+            d["sealed_admin_key_path"] = str(self.store.sealed_admin_key_path(p.slug))
             d["admin_install_url"] = (
                 f"https://github.com/apps/{p.admin_app_slug}/installations/new"
                 if p.admin_app_slug
@@ -542,8 +550,14 @@ def make_handler(wizard_state: WizardState):
                         raise ValueError("repo must be in owner/name format.")
 
                     profile = wizard_state.store.load_profile(slug)
-                    admin_key = wizard_state.store.admin_key_path(slug)
-                    if not profile.admin_app_id or not admin_key.is_file():
+                    admin_key, key_loc = wizard_state.store.resolve_admin_key_path(slug)
+                    if key_loc == "sealed_unreadable":
+                        raise ValueError(
+                            f"Owner Provisioner key is sealed under {wizard_state.store.sealed_admin_key_path(slug)} "
+                            "(isolated from unprivileged processes). Run `sudo ./dark-factory provision "
+                            f"--company {slug} --repo {repo} --tier {tier}` in your terminal."
+                        )
+                    if not profile.admin_app_id or admin_key is None:
                         raise ValueError(
                             f"Company {slug!r} has no Owner Provisioner App (<company>-df-admin) yet. "
                             "Register it first in Step 4."
@@ -603,15 +617,23 @@ def make_handler(wizard_state: WizardState):
                     owners_raw = str(body.get("codeowners", "")).strip()
                     codeowners = [o.strip() for o in owners_raw.replace(",", " ").split() if o.strip()]
                     central = str(body.get("central_gate_repo", "")).strip() or None
+                    central_ref = str(body.get("central_gate_ref", "")).strip() or None
                     holdout = str(body.get("holdout_repo", "")).strip() or None
                     target_dir = str(body.get("target_dir", "")).strip() or None
                     if "/" not in repo:
                         raise ValueError("repo must be in owner/name format.")
+                    if central:
+                        central_ref = resolve_central_gate_sha(
+                            central,
+                            requested_ref=central_ref,
+                            api_base=wizard_state.api_base,
+                        )
                     files = build_scaffold_files(
                         repo=repo,
                         tier=tier,
                         codeowners=codeowners,
                         central_gate_repo=central,
+                        central_gate_ref=central_ref,
                         holdout_repo=holdout,
                     )
                     written: list[str] = []

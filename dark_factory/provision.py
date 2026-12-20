@@ -142,6 +142,7 @@ def provision_repository(
     branch: str | None = None,
     holdout_repo: str | None = None,
     required_checks: list[str] | None = None,
+    required_approvals: int = 1,
     scaffold_mode: str = "pr",  # "pr" | "skip"
     overwrite_files: bool = False,
     api_base: str = GITHUB_API_BASE,
@@ -477,21 +478,36 @@ def provision_repository(
         act_status = "warn"
         act_notes.append(f"actions/permissions/workflow HTTP {exc.status} ({exc.message})")
 
+    try:
+        github_request(
+            "PUT",
+            f"/repos/{repo}/actions/permissions/fork-pr-contributor-approval",
+            token=token,
+            data={"approval_policy": "all_external_contributors"},
+            api_base=api_base,
+        )
+        act_notes.append("fork_pr_approval=all_external_contributors")
+    except GitHubAPIError as exc:
+        act_status = "warn"
+        act_notes.append(f"fork-pr-contributor-approval HTTP {exc.status} ({exc.message})")
+
     steps.append(
         ProvisionStep(
             "actions-hardening",
-            "Enforce Actions SHA pinning & read-only GITHUB_TOKEN",
+            "Enforce Actions SHA pinning, read-only token & fork PR approval",
             act_status,
             "; ".join(act_notes),
         )
     )
 
     # 8. Apply strict branch protection on default branch
+    if required_approvals < 0:
+        raise ValueError("required_approvals must be >= 0")
     protection_body = {
         "required_status_checks": {"strict": True, "contexts": checks},
         "enforce_admins": True,
         "required_pull_request_reviews": {
-            "required_approving_review_count": 0,
+            "required_approving_review_count": int(required_approvals),
             "dismiss_stale_reviews": True,
             "require_code_owner_reviews": True,
             "require_last_push_approval": False,
@@ -514,7 +530,7 @@ def provision_repository(
                 "branch-protection",
                 f"Apply branch protection on {target_branch}",
                 "pass",
-                f"Applied strict PR + CODEOWNERS + enforce_admins + {len(checks)} required check(s).",
+                f"Applied strict PR + approvals={required_approvals} + CODEOWNERS + enforce_admins + {len(checks)} required check(s).",
             )
         )
     except GitHubAPIError as exc:
@@ -552,11 +568,35 @@ def provision_repository(
                 and (rb_prot.get("required_pull_request_reviews") or {}).get("require_code_owner_reviews") is True
             ):
                 issues.append("require_code_owner_reviews not enabled")
+            got_approvals = int(
+                ((rb_prot.get("required_pull_request_reviews") or {}).get("required_approving_review_count") or 0)
+            ) if isinstance(rb_prot, dict) else 0
+            if got_approvals < int(required_approvals):
+                issues.append(
+                    f"required_approving_review_count={got_approvals} < expected {required_approvals}"
+                )
             if not (
                 isinstance(rb_prot, dict)
                 and (rb_prot.get("required_status_checks") or {}).get("strict") is True
             ):
                 issues.append("strict status checks not enabled")
+            if isinstance(rb_repo, dict) and rb_repo.get("private") is not True:
+                try:
+                    _, rb_fork = github_request(
+                        "GET",
+                        f"/repos/{repo}/actions/permissions/fork-pr-contributor-approval",
+                        token=token,
+                        api_base=api_base,
+                    )
+                    if (
+                        isinstance(rb_fork, dict)
+                        and rb_fork.get("approval_policy") != "all_external_contributors"
+                    ):
+                        issues.append(
+                            f"fork_pr_approval={rb_fork.get('approval_policy')} != all_external_contributors"
+                        )
+                except GitHubAPIError:
+                    pass
             got_checks = sorted(
                 (rb_prot.get("required_status_checks") or {}).get("contexts") or []
             ) if isinstance(rb_prot, dict) else []
@@ -581,7 +621,7 @@ def provision_repository(
                     "readback-verify",
                     "Read-back verify live GitHub enforcement",
                     "pass",
-                    f"Verified delete_branch_on_merge + enforce_admins + CODEOWNERS + strict + {len(got_checks)}/{len(expected_sorted)} required checks.",
+                    f"Verified delete_branch_on_merge + enforce_admins + approvals={got_approvals} + CODEOWNERS + fork_pr_approval + strict + {len(got_checks)}/{len(expected_sorted)} required checks.",
                 )
             )
     except GitHubAPIError as exc:

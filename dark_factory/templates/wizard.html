@@ -505,8 +505,9 @@ function renderCompanyContext() {
   if (ACTIVE.last_proof_passed) step3.classList.add('done');
   if (ACTIVE.last_audit_passed) step4.classList.add('done');
 
-  const provLine = ACTIVE.admin_app_id && ACTIVE.admin_installation_id && ACTIVE.has_admin_private_key
-    ? `Provisioner: ✓ <code>${ACTIVE.admin_app_id}</code> (${(ACTIVE.admin_repositories || []).length} repos)`
+  const provSealed = ACTIVE.admin_key_status === 'sealed';
+  const provLine = ACTIVE.admin_app_id && ACTIVE.admin_installation_id && (ACTIVE.has_admin_private_key || provSealed)
+    ? `Provisioner: ✓ <code>${ACTIVE.admin_app_id}</code> (${provSealed ? 'sealed · sudo CLI' : `${(ACTIVE.admin_repositories || []).length} repos`})`
     : (ACTIVE.admin_app_id ? `Provisioner: install pending` : `Provisioner: not set up`);
 
   meta.innerHTML =
@@ -557,14 +558,27 @@ function renderProvisionerStatus() {
     btnSync.style.display = 'none';
     return;
   }
-  const hasApp = !!(ACTIVE.admin_app_id && ACTIVE.has_admin_private_key);
+  const isSealed = ACTIVE.admin_key_status === 'sealed';
+  const hasApp = !!(ACTIVE.admin_app_id && (ACTIVE.has_admin_private_key || isSealed));
   const hasInstall = !!(hasApp && ACTIVE.admin_installation_id);
-  if (hasInstall) {
+  if (hasInstall && isSealed) {
     badge.className = 'badge pass';
-    badge.textContent = 'Ready';
+    badge.textContent = 'Sealed (OS Isolated)';
     info.innerHTML =
       `App: <strong>${ACTIVE.admin_app_name || ACTIVE.admin_app_slug}</strong> (ID <code>${ACTIVE.admin_app_id}</code>, Install <code>${ACTIVE.admin_installation_id}</code>) · ` +
-      `Accessible repos: <strong>${(ACTIVE.admin_repositories || []).length}</strong>`;
+      `Key sealed at <code>${ACTIVE.sealed_admin_key_path || '/etc/dark-factory'}</code> (unreadable by coding agents). Run <code>sudo ./dark-factory provision --company ${ACTIVE.slug} --repo owner/name</code>.`;
+    btnCreate.style.display = 'none';
+    btnInstall.style.display = 'inline-block';
+    btnInstall.textContent = 'Manage Provisioner Repos on GitHub →';
+    btnInstall.className = 'secondary';
+    btnSync.style.display = 'none';
+  } else if (hasInstall) {
+    badge.className = ACTIVE.admin_key_exposed_in_home ? 'badge warn' : 'badge pass';
+    badge.textContent = ACTIVE.admin_key_exposed_in_home ? 'Ready (Unsealed in $HOME)' : 'Ready';
+    info.innerHTML =
+      `App: <strong>${ACTIVE.admin_app_name || ACTIVE.admin_app_slug}</strong> (ID <code>${ACTIVE.admin_app_id}</code>, Install <code>${ACTIVE.admin_installation_id}</code>) · ` +
+      `Accessible repos: <strong>${(ACTIVE.admin_repositories || []).length}</strong>` +
+      (ACTIVE.admin_key_exposed_in_home ? ` · <em>Run <code>./dark-factory seal-admin-key --company ${ACTIVE.slug}</code> to isolate out of $HOME.</em>` : '');
     btnCreate.style.display = 'none';
     btnInstall.style.display = 'inline-block';
     btnInstall.textContent = 'Manage Provisioner Repos on GitHub →';
