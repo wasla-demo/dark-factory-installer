@@ -1,0 +1,7 @@
+# Protected Dark Factory control-plane paths.
+# Changes to any path below require review from a human Code Owner.
+/.gates/              @wasla-demo @qbizns
+/.github/workflows/   @wasla-demo @qbizns
+/.semgrep/            @wasla-demo @qbizns
+/CODEOWNERS           @wasla-demo @qbizns
+/.dockerignore        @wasla-demo @qbizns
