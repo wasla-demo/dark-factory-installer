@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 import tempfile
 import webbrowser
@@ -403,13 +404,14 @@ def _cmd_seal_admin_key(args: argparse.Namespace, store: ConfigStore) -> int:
         if "PRIVATE KEY" not in pem:
             raise SystemExit("Refusing to seal: PEM header missing.")
         target.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(store.admin_root, 0o700)
-        os.chmod(store.admin_root / "companies", 0o700)
-        os.chmod(target.parent, 0o700)
+        owner_dir_mode = stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR
+        for d in (store.admin_root, store.admin_root / "companies", target.parent):
+            d.chmod(owner_dir_mode)
+            os.chown(d, 0, 0)
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(pem.strip() + "\n")
-        os.chmod(target, 0o400)
+        target.chmod(stat.S_IRUSR)
         os.chown(target, 0, 0)
         if store.admin_key_path(cleaned).is_file():
             store.admin_key_path(cleaned).unlink()
