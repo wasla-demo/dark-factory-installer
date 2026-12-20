@@ -1,0 +1,47 @@
+{
+  "tier": "tier-2",
+  "repo": "wasla-demo/dark-factory-installer",
+  "code": {
+    "semgrep": {
+      "block_on": [
+        "ERROR"
+      ],
+      "warn_on": [
+        "WARNING"
+      ]
+    }
+  },
+  "dependencies": {
+    "trivy": {
+      "block_on": [
+        "CRITICAL",
+        "HIGH"
+      ],
+      "ignore_unfixed": true
+    }
+  },
+  "image": {
+    "trivy": {
+      "os_packages_at_most": "warn",
+      "app_packages_block_on": [
+        "CRITICAL",
+        "HIGH"
+      ]
+    }
+  },
+  "secrets": {
+    "gitleaks": "block",
+    "trufflehog_verified": "block"
+  },
+  "workflows": {
+    "zizmor": "block",
+    "actionlint": "block"
+  },
+  "mutation": {
+    "floor_percent": 0
+  },
+  "suppressions": {
+    "max_days": 90,
+    "require_reason": true
+  }
+}
