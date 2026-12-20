@@ -202,11 +202,27 @@ class TestOnboardScaffold(unittest.TestCase):
         )
         self.assertIn(".github/workflows/dark-factory-security.yml", files)
         self.assertNotIn(".gates/security-policy.json", files)
+        self.assertNotIn(".gates/pins.json", files)
         self.assertNotIn("scripts/lockdown-repo.sh", files)
         self.assertIn(f"tier-3.yml@{sha}", files[".github/workflows/dark-factory-security.yml"])
         checks = required_checks_for_tier("3", central_gate_repo="wasla-demo/platform-gates")
         self.assertEqual(len(checks), 5)
         self.assertIn("tier-3 / security / secrets (gitleaks)", checks)
+
+        tier2_files = build_scaffold_files(
+            repo="wasla-demo/api",
+            tier="2",
+            codeowners=["@wasla-demo"],
+            central_gate_repo="wasla-demo/platform-gates",
+            central_gate_ref=sha,
+            include_lockdown_script=False,
+        )
+        self.assertIn(".gates/security-policy.json", tier2_files)
+        self.assertNotIn(".gates/pins.json", tier2_files)
+        parsed_policy = json.loads(tier2_files[".gates/security-policy.json"])
+        self.assertEqual(parsed_policy["version"], 1)
+        self.assertIn("verdict", parsed_policy)
+        self.assertIn("actionlint", parsed_policy)
 
 
 class TestWizardEndToEnd(unittest.TestCase):
