@@ -282,8 +282,7 @@ jobs:
     with:
       gates_repo: {central_gate_repo}
       gates_ref: {gate_ref}
-{policy_line}    secrets: inherit
-"""
+{policy_line}"""
     else:
         # Standalone Tier-appropriate starter security workflow (all actions pinned by SHA).
         files[".github/workflows/dark-factory-security.yml"] = """name: Dark Factory Security Gate
