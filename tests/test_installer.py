@@ -205,6 +205,7 @@ class TestOnboardScaffold(unittest.TestCase):
         self.assertNotIn(".gates/pins.json", files)
         self.assertNotIn("scripts/lockdown-repo.sh", files)
         self.assertIn(f"tier-3.yml@{sha}", files[".github/workflows/dark-factory-security.yml"])
+        self.assertNotIn("secrets: inherit", files[".github/workflows/dark-factory-security.yml"])
         checks = required_checks_for_tier("3", central_gate_repo="wasla-demo/platform-gates")
         self.assertEqual(len(checks), 5)
         self.assertIn("tier-3 / security / secrets (gitleaks)", checks)
