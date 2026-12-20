@@ -89,6 +89,136 @@ class TestConfigStore(unittest.TestCase):
             with self.assertRaises(ValueError):
                 store.save_private_key("valid", "not-a-pem")
 
+    def test_resolve_admin_key_priority_and_home_exposure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home_root = Path(td) / "df-home"
+            sealed_root = Path(td) / "etc-df"
+            explicit_key = Path(td) / "explicit.pem"
+            priv, _ = _generate_rsa_keypair(Path(td))
+            pem = priv.read_text(encoding="utf-8")
+            explicit_key.write_text(pem, encoding="utf-8")
+
+            store = ConfigStore(home_root, admin_root=sealed_root)
+            self.assertEqual(store.resolve_admin_key_path("acme"), (None, "missing"))
+            self.assertFalse(store.is_admin_key_exposed_in_home("acme"))
+
+            # Unsealed key in $HOME is flagged as exposed
+            store.save_admin_private_key("acme", pem)
+            self.assertTrue(store.is_admin_key_exposed_in_home("acme"))
+            self.assertEqual(
+                store.resolve_admin_key_path("acme"),
+                (store.admin_key_path("acme"), "home_unsealed"),
+            )
+
+            # Sealed key in admin_root takes precedence over $HOME
+            sealed_path = store.sealed_admin_key_path("acme")
+            sealed_path.parent.mkdir(parents=True, exist_ok=True)
+            sealed_path.write_text(pem, encoding="utf-8")
+            self.assertEqual(store.resolve_admin_key_path("acme"), (sealed_path, "sealed"))
+
+            # Explicit path takes highest precedence
+            self.assertEqual(
+                store.resolve_admin_key_path("acme", explicit_path=explicit_key),
+                (explicit_key, "explicit"),
+            )
+
+            # Removing $HOME copy clears exposure flag
+            store.admin_key_path("acme").unlink()
+            self.assertFalse(store.is_admin_key_exposed_in_home("acme"))
+
+    def test_wizard_reports_sealed_admin_key_without_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home_root = Path(td) / "df-home"
+            sealed_root = Path(td) / "etc-df"
+            sealed_dir = sealed_root / "companies" / "acme"
+            sealed_dir.mkdir(parents=True, exist_ok=True)
+            (sealed_dir / "owner-provisioner.pem").write_text("PRIVATE KEY\n", encoding="utf-8")
+            os.chmod(sealed_root, 0o000)
+            try:
+                store = ConfigStore(home_root, admin_root=sealed_root)
+                store.save_profile(
+                    CompanyProfile(
+                        slug="acme",
+                        owner="acme",
+                        admin_app_id=888,
+                        admin_installation_id=999,
+                        admin_key_sealed=True,
+                    )
+                )
+                wiz_srv, wiz_state = create_server(store, port=0)
+                try:
+                    companies = wiz_state.serialize_companies()
+                    self.assertEqual(len(companies), 1)
+                    self.assertEqual(companies[0]["admin_key_status"], "sealed")
+                    self.assertFalse(companies[0]["admin_key_exposed_in_home"])
+                finally:
+                    wiz_srv.server_close()
+            finally:
+                os.chmod(sealed_root, 0o700)
+
+    def test_doctor_cli_flags_home_admin_key_and_passes_when_sealed(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from dark_factory.cli import main as cli_main
+
+        with tempfile.TemporaryDirectory() as td:
+            home_root = Path(td) / "df-home"
+            sealed_root = Path(td) / "etc-df"
+            priv, _ = _generate_rsa_keypair(Path(td))
+            pem = priv.read_text(encoding="utf-8")
+
+            store = ConfigStore(home_root, admin_root=sealed_root)
+            store.save_profile(
+                CompanyProfile(
+                    slug="wasla-demo",
+                    owner="wasla-demo",
+                    app_id=101,
+                    installation_id=202,
+                    admin_app_id=303,
+                    admin_installation_id=404,
+                )
+            )
+            store.save_admin_private_key("wasla-demo", pem)
+
+            old_home = os.environ.get("DARK_FACTORY_HOME")
+            old_admin = os.environ.get("DARK_FACTORY_ADMIN_ROOT")
+            os.environ["DARK_FACTORY_HOME"] = str(home_root)
+            os.environ["DARK_FACTORY_ADMIN_ROOT"] = str(sealed_root)
+            try:
+                # 1. Exposed in $HOME -> doctor fails (exit 1)
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli_main(["doctor", "--company", "wasla-demo", "--json"])
+                self.assertEqual(rc, 1, buf.getvalue())
+                report = json.loads(buf.getvalue())
+                self.assertFalse(report["passed"])
+
+                # 2. Sealed in admin_root & removed from $HOME -> doctor passes (exit 0)
+                sealed_path = store.sealed_admin_key_path("wasla-demo")
+                sealed_path.parent.mkdir(parents=True, exist_ok=True)
+                sealed_path.write_text(pem, encoding="utf-8")
+                os.chmod(sealed_path, 0o400)
+                store.admin_key_path("wasla-demo").unlink()
+                prof = store.load_profile("wasla-demo")
+                prof.admin_key_sealed = True
+                store.save_profile(prof)
+
+                buf2 = io.StringIO()
+                with redirect_stdout(buf2):
+                    rc2 = cli_main(["doctor", "--company", "wasla-demo", "--json"])
+                self.assertEqual(rc2, 0, buf2.getvalue())
+                report2 = json.loads(buf2.getvalue())
+                self.assertTrue(report2["passed"])
+            finally:
+                if old_home is None:
+                    os.environ.pop("DARK_FACTORY_HOME", None)
+                else:
+                    os.environ["DARK_FACTORY_HOME"] = old_home
+                if old_admin is None:
+                    os.environ.pop("DARK_FACTORY_ADMIN_ROOT", None)
+                else:
+                    os.environ["DARK_FACTORY_ADMIN_ROOT"] = old_admin
+
 
 class TestGitHubAppCryptoAndManifest(unittest.TestCase):
     def test_rs256_jwt_verifies_with_openssl(self) -> None:
