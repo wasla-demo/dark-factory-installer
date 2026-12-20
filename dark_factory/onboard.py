@@ -162,15 +162,46 @@ def build_scaffold_files(
 
     expiry_date = (datetime.now(timezone.utc) + timedelta(days=90)).strftime("%Y-%m-%d")
     policy = {
+        "version": 1,
         "tier": tier_cfg["id"],
         "repo": repo,
-        "code": {"semgrep": {"block_on": ["ERROR"], "warn_on": ["WARNING"]}},
-        "dependencies": {"trivy": {"block_on": ["CRITICAL", "HIGH"], "ignore_unfixed": True}},
-        "image": {"trivy": {"os_packages_at_most": "warn", "app_packages_block_on": ["CRITICAL", "HIGH"]}},
-        "secrets": {"gitleaks": "block", "trufflehog_verified": "block"},
-        "workflows": {"zizmor": "block", "actionlint": "block"},
+        "verdict": {
+            "block_at_or_above": "high",
+            "warn_at_or_above": "medium",
+            "os_packages_at_most": "warn",
+        },
+        "actionlint": {
+            "default": "medium",
+            "severity": {
+                "syntax-check": "high",
+                "expression": "high",
+                "credentials": "high",
+                "action": "medium",
+                "workflow-call": "medium",
+                "job-needs": "medium",
+                "matrix": "medium",
+                "events": "medium",
+                "env-var": "medium",
+                "id": "medium",
+                "glob": "medium",
+                "runner-label": "medium",
+                "shellcheck": "low",
+                "pyflakes": "low",
+                "deprecated-commands": "low",
+            },
+        },
+        "secrets": {"unverified_at_most": "warn"},
         "mutation": {"floor_percent": tier_cfg["mutation_floor"]},
-        "suppressions": {"max_days": 90, "require_reason": True},
+        "suppressions": {
+            "max_days": 90,
+            "reasons": [
+                "false-positive",
+                "test-fixture",
+                "accepted-risk",
+                "not-applicable",
+                "upstream-fix-pending",
+            ],
+        },
     }
 
     pins = {
@@ -220,6 +251,8 @@ Your GitHub App intentionally does **not** have `workflows: write` permission â€
     }
     if not (central_gate_repo and tier == "3"):
         files[".gates/security-policy.json"] = json.dumps(policy, indent=2) + "\n"
+    if not central_gate_repo:
+        # Central platform-gates owns engine/pins.json as the single source of truth.
         files[".gates/pins.json"] = json.dumps(pins, indent=2) + "\n"
 
     if central_gate_repo:

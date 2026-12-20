@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "tier": "tier-2",
+  "repo": "wasla-demo/dark-factory-installer",
+  "verdict": {
+    "block_at_or_above": "high",
+    "warn_at_or_above": "medium",
+    "os_packages_at_most": "warn"
+  },
+  "actionlint": {
+    "default": "medium",
+    "severity": {
+      "syntax-check": "high",
+      "expression": "high",
+      "credentials": "high",
+      "action": "medium",
+      "workflow-call": "medium",
+      "job-needs": "medium",
+      "matrix": "medium",
+      "events": "medium",
+      "env-var": "medium",
+      "id": "medium",
+      "glob": "medium",
+      "runner-label": "medium",
+      "shellcheck": "low",
+      "pyflakes": "low",
+      "deprecated-commands": "low"
+    }
+  },
+  "secrets": {
+    "unverified_at_most": "warn"
+  },
+  "mutation": {
+    "floor_percent": 0
+  },
+  "suppressions": {
+    "max_days": 90,
+    "reasons": [
+      "false-positive",
+      "test-fixture",
+      "accepted-risk",
+      "not-applicable",
+      "upstream-fix-pending"
+    ]
+  }
+}
