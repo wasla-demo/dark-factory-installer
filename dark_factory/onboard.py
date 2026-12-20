@@ -1,0 +1,602 @@
+"""Repository onboarding scaffolding, Tier templates, lockdown script, and live audit."""
+
+from __future__ import annotations
+
+import json
+import shlex
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from .github_app import GITHUB_API_BASE, GitHubAPIError, github_request
+
+TIERS: dict[str, dict[str, Any]] = {
+    "1": {
+        "id": "tier-1",
+        "name": "Tier 1 — Production Critical",
+        "description": (
+            "Full 7-stage deterministic gate (secrets, lint, types, unit, Docker build, "
+            "mutation testing, private holdout suite) + 6 security scanners + Cosign signed digest deploy."
+        ),
+        "required_checks": [
+            "gates",
+            "code (semgrep)",
+            "dependencies (trivy)",
+            "image (trivy)",
+            "secrets (gitleaks)",
+            "secrets-verified (trufflehog)",
+            "workflows (zizmor, actionlint)",
+            "pins (expiry)",
+            "policy (pass, warn, block)",
+            "publish findings (SARIF)",
+        ],
+        "central_required_checks": [
+            "tier-1 / security / code (semgrep)",
+            "tier-1 / security / dependencies (trivy)",
+            "tier-1 / security / image (trivy)",
+            "tier-1 / security / secrets (gitleaks)",
+            "tier-1 / security / secrets-verified (trufflehog)",
+            "tier-1 / security / workflows (zizmor, actionlint)",
+            "tier-1 / security / pins (expiry)",
+            "tier-1 / security / policy (pass, warn, block)",
+            "tier-1 / security / publish findings (SARIF)",
+        ],
+        "needs_holdout": True,
+        "mutation_floor": 70,
+    },
+    "2": {
+        "id": "tier-2",
+        "name": "Tier 2 — Standard Service / API",
+        "description": (
+            "Fast deterministic checks (secrets, lint, types, unit) + Semgrep, Trivy, "
+            "Gitleaks, TruffleHog, Zizmor/Actionlint, and policy enforcement."
+        ),
+        "required_checks": [
+            "gates",
+            "code (semgrep)",
+            "dependencies (trivy)",
+            "secrets (gitleaks)",
+            "secrets-verified (trufflehog)",
+            "workflows (zizmor, actionlint)",
+            "policy (pass, warn, block)",
+        ],
+        "central_required_checks": [
+            "tier-2 / security / code (semgrep)",
+            "tier-2 / security / dependencies (trivy)",
+            "tier-2 / security / secrets (gitleaks)",
+            "tier-2 / security / secrets-verified (trufflehog)",
+            "tier-2 / security / workflows (zizmor, actionlint)",
+            "tier-2 / security / pins (expiry)",
+            "tier-2 / security / policy (pass, warn, block)",
+            "tier-2 / security / publish findings (SARIF)",
+        ],
+        "needs_holdout": False,
+        "mutation_floor": 0,
+    },
+    "3": {
+        "id": "tier-3",
+        "name": "Tier 3 — Static Site / Docs / Lightweight",
+        "description": (
+            "Fast <60s security floor: verified secret scanning, workflow hardening "
+            "(zizmor + actionlint), policy enforcement, CODEOWNERS, and locked main branch."
+        ),
+        "required_checks": [
+            "secrets (gitleaks)",
+            "secrets-verified (trufflehog)",
+            "workflows (zizmor, actionlint)",
+        ],
+        "central_required_checks": [
+            "tier-3 / security / secrets (gitleaks)",
+            "tier-3 / security / secrets-verified (trufflehog)",
+            "tier-3 / security / workflows (zizmor, actionlint)",
+            "tier-3 / security / policy (pass, warn, block)",
+            "tier-3 / security / publish findings (SARIF)",
+        ],
+        "needs_holdout": False,
+        "mutation_floor": 0,
+    },
+}
+
+
+def required_checks_for_tier(
+    tier: str, *, central_gate_repo: str | None = None
+) -> list[str]:
+    """Return exact required status check contexts for a tier (standalone or central platform-gates)."""
+    if tier not in TIERS:
+        raise ValueError(f"Unknown tier {tier!r}; expected one of {sorted(TIERS)}")
+    tier_cfg = TIERS[tier]
+    if central_gate_repo:
+        return list(tier_cfg["central_required_checks"])
+    return list(tier_cfg["required_checks"])
+
+
+@dataclass
+class AuditItem:
+    id: str
+    title: str
+    status: str  # "pass" | "fail" | "warn" | "info"
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class RepoAuditReport:
+    repo: str
+    tier: str
+    audited_at: str
+    score: int
+    total: int
+    items: list[AuditItem] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repo": self.repo,
+            "tier": self.tier,
+            "audited_at": self.audited_at,
+            "score": self.score,
+            "total": self.total,
+            "items": [i.to_dict() for i in self.items],
+        }
+
+
+def build_scaffold_files(
+    *,
+    repo: str,
+    tier: str,
+    codeowners: list[str],
+    central_gate_repo: str | None = None,
+    central_gate_ref: str | None = None,
+    holdout_repo: str | None = None,
+    include_lockdown_script: bool = True,
+) -> dict[str, str]:
+    """Return a map of relative path -> file contents to onboard a repository."""
+    if tier not in TIERS:
+        raise ValueError(f"Unknown tier {tier!r}; expected one of {sorted(TIERS)}")
+    tier_cfg = TIERS[tier]
+    owners_line = " ".join(
+        handle if handle.startswith("@") else f"@{handle}" for handle in codeowners
+    ) or "@OWNER_HANDLE"
+
+    expiry_date = (datetime.now(timezone.utc) + timedelta(days=90)).strftime("%Y-%m-%d")
+    policy = {
+        "tier": tier_cfg["id"],
+        "repo": repo,
+        "code": {"semgrep": {"block_on": ["ERROR"], "warn_on": ["WARNING"]}},
+        "dependencies": {"trivy": {"block_on": ["CRITICAL", "HIGH"], "ignore_unfixed": True}},
+        "image": {"trivy": {"os_packages_at_most": "warn", "app_packages_block_on": ["CRITICAL", "HIGH"]}},
+        "secrets": {"gitleaks": "block", "trufflehog_verified": "block"},
+        "workflows": {"zizmor": "block", "actionlint": "block"},
+        "mutation": {"floor_percent": tier_cfg["mutation_floor"]},
+        "suppressions": {"max_days": 90, "require_reason": True},
+    }
+
+    pins = {
+        "schema_version": 1,
+        "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "review_by": expiry_date,
+        "pins": {},
+    }
+
+    codeowners_content = f"""# Protected Dark Factory control-plane paths.
+# Changes to any path below require review from a human Code Owner.
+/.gates/              {owners_line}
+/.github/workflows/   {owners_line}
+/.semgrep/            {owners_line}
+/CODEOWNERS           {owners_line}
+/.dockerignore        {owners_line}
+"""
+
+    holdout_note = (
+        f"- Private holdout acceptance repo: `{holdout_repo}` (your credentials intentionally cannot read it).\n"
+        if holdout_repo
+        else ""
+    )
+    agents_md = f"""# AGENTS.md
+
+This repository is protected by the **Dark Factory** deterministic gate ({tier_cfg['name']}).
+Every pull request is verified automatically without relying on an AI model to self-grade.
+
+## Rules for AI Coding Agents
+- Work through your scoped GitHub App installation token (`contents: write`, `pull_requests: write`).
+- Always open a Pull Request against `main`. Never attempt direct pushes to `main`.
+- Never edit or weaken tests, suppressions, or gate policies to turn a red check green.
+{holdout_note}
+## Protected Control-Plane Paths (Human Code Owner Required)
+- `.gates/`
+- `.github/workflows/`
+- `.semgrep/`
+- `CODEOWNERS`
+- `.dockerignore`
+
+Your GitHub App intentionally does **not** have `workflows: write` permission — GitHub blocks workflow edits at the server level.
+"""
+
+    files: dict[str, str] = {
+        "CODEOWNERS": codeowners_content,
+        "AGENTS.md": agents_md,
+    }
+    if not (central_gate_repo and tier == "3"):
+        files[".gates/security-policy.json"] = json.dumps(policy, indent=2) + "\n"
+        files[".gates/pins.json"] = json.dumps(pins, indent=2) + "\n"
+
+    if central_gate_repo:
+        # Thin ~20-line caller pointing to a central platform-gates reusable workflow repo.
+        gate_ref = (central_gate_ref or "main").strip() or "main"
+        policy_line = (
+            ""
+            if tier == "3"
+            else "      policy_path: .gates/security-policy.json\n"
+        )
+        files[".github/workflows/dark-factory-security.yml"] = f"""name: dark-factory-security
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+jobs:
+  {tier_cfg['id']}:
+    uses: {central_gate_repo}/.github/workflows/{tier_cfg['id']}.yml@{gate_ref}
+    with:
+      gates_repo: {central_gate_repo}
+      gates_ref: {gate_ref}
+{policy_line}    secrets: inherit
+"""
+    else:
+        # Standalone Tier-appropriate starter security workflow (all actions pinned by SHA).
+        files[".github/workflows/dark-factory-security.yml"] = """name: Dark Factory Security Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  secrets-gitleaks:
+    name: secrets (gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  secrets-trufflehog:
+    name: secrets-verified (trufflehog)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: trufflesecurity/trufflehog@5d93524455d621963117357b39f49e8a9a690497 # v3
+        with:
+          extra_args: --only-verified
+
+  workflows-audit:
+    name: workflows (zizmor, actionlint)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - name: Run actionlint
+        run: |
+          bash <(curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
+          ./actionlint
+"""
+
+    if include_lockdown_script:
+        files["scripts/lockdown-repo.sh"] = generate_lockdown_script(
+            repo=repo,
+            tier=tier,
+            central_gate_repo=central_gate_repo,
+            holdout_repo=holdout_repo,
+        )
+    return files
+
+
+def generate_lockdown_script(
+    *,
+    repo: str,
+    tier: str,
+    branch: str = "main",
+    central_gate_repo: str | None = None,
+    holdout_repo: str | None = None,
+) -> str:
+    """Generate an idempotent owner lockdown script with read-back verification."""
+    tier_cfg = TIERS[tier]
+    checks_json = json.dumps(
+        required_checks_for_tier(tier, central_gate_repo=central_gate_repo)
+    )
+    holdout_block = ""
+    if holdout_repo:
+        holdout_block = f"""
+echo "→ Locking down private holdout repo {shlex.quote(holdout_repo)} (Actions off, Dependabot on)..."
+gh api -X PUT /repos/{holdout_repo}/actions/permissions --input - <<< '{{"enabled":false}}' >/dev/null
+gh api -X PUT /repos/{holdout_repo}/vulnerability-alerts >/dev/null
+echo "  ✓ Holdout hardened"
+"""
+    return f"""#!/usr/bin/env bash
+# Dark Factory Repo Lockdown — generated by dark-factory-installer ({tier_cfg['name']})
+# Run as the repository OWNER (not the coding agent App):
+#   bash scripts/lockdown-repo.sh
+set -euo pipefail
+
+REPO={shlex.quote(repo)}
+BRANCH={shlex.quote(branch)}
+CONTEXTS_JSON={shlex.quote(checks_json)}
+
+echo "→ Hardening repository settings on $REPO..."
+gh api -X PATCH "/repos/$REPO" --input - <<< '{{"delete_branch_on_merge":true}}' >/dev/null
+gh api -X PUT "/repos/$REPO/vulnerability-alerts" >/dev/null || true
+gh api -X PUT "/repos/$REPO/automated-security-fixes" >/dev/null || true
+gh api -X PUT "/repos/$REPO/actions/permissions" --input - <<< '{{"enabled":true,"allowed_actions":"all","sha_pinning_required":true}}' >/dev/null || true
+gh api -X PUT "/repos/$REPO/actions/permissions/workflow" --input - <<< '{{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}}' >/dev/null || true
+
+echo "→ Applying branch protection on $REPO ($BRANCH)..."
+BODY=$(python3 - "$CONTEXTS_JSON" <<'PY'
+import json, sys
+print(json.dumps({{
+    "required_status_checks": {{"strict": True, "contexts": json.loads(sys.argv[1])}},
+    "enforce_admins": True,
+    "required_pull_request_reviews": {{
+        "required_approving_review_count": 0,
+        "dismiss_stale_reviews": True,
+        "require_code_owner_reviews": True,
+        "require_last_push_approval": False,
+    }},
+    "restrictions": None,
+    "allow_force_pushes": False,
+    "allow_deletions": False,
+    "required_conversation_resolution": True,
+}}))
+PY
+)
+gh api -X PUT "/repos/$REPO/branches/$BRANCH/protection" --input - <<< "$BODY" >/dev/null
+
+echo "→ Reading back branch protection to verify..."
+READBACK=$(gh api "/repos/$REPO/branches/$BRANCH/protection")
+python3 - "$CONTEXTS_JSON" "$READBACK" <<'PY'
+import json, sys
+expected = sorted(json.loads(sys.argv[1]))
+actual = json.loads(sys.argv[2])
+got = sorted(actual.get("required_status_checks", {{}}).get("contexts", []))
+assert actual.get("enforce_admins", {{}}).get("enabled") is True, "enforce_admins not enabled"
+assert actual.get("required_pull_request_reviews", {{}}).get("require_code_owner_reviews") is True, "CODEOWNERS review not required"
+assert actual.get("required_status_checks", {{}}).get("strict") is True, "strict status checks not enabled"
+assert got == expected, f"required checks mismatch: expected {{expected}}, got {{got}}"
+print(f"  ✓ Verified {{len(got)}}/{{len(expected)}} required checks + enforce_admins + CODEOWNERS")
+PY
+{holdout_block}
+echo "✓ Dark Factory lockdown verified on $REPO."
+"""
+
+
+def write_scaffold_to_directory(
+    files: dict[str, str], target_dir: Path, *, overwrite: bool = False
+) -> list[Path]:
+    """Write scaffold files into a local directory (for dry-run preview or local repo)."""
+    written: list[Path] = []
+    for rel, content in files.items():
+        dest = target_dir / rel
+        if dest.exists() and not overwrite:
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+        if rel.endswith(".sh"):
+            dest.chmod(0o755)
+        written.append(dest)
+    return written
+
+
+def audit_repository(
+    *,
+    repo: str,
+    token: str,
+    tier: str = "1",
+    branch: str = "main",
+    api_base: str = GITHUB_API_BASE,
+) -> RepoAuditReport:
+    """Audit a GitHub repository's live Dark Factory posture."""
+    items: list[AuditItem] = []
+    audited_at = datetime.now(timezone.utc).isoformat()
+    tier_cfg = TIERS.get(tier, TIERS["1"])
+
+    # 1. Repo metadata & delete_branch_on_merge
+    try:
+        _, repo_data = github_request("GET", f"/repos/{repo}", token=token, api_base=api_base)
+        del_branch = repo_data.get("delete_branch_on_merge")
+        if del_branch is True:
+            items.append(
+                AuditItem(
+                    "delete-head-branches",
+                    "Auto-delete head branches on merge",
+                    "pass",
+                    "delete_branch_on_merge is enabled.",
+                )
+            )
+        elif del_branch is False:
+            items.append(
+                AuditItem(
+                    "delete-head-branches",
+                    "Auto-delete head branches on merge",
+                    "fail",
+                    "delete_branch_on_merge is disabled (stale branches accumulate).",
+                )
+            )
+        else:
+            items.append(
+                AuditItem(
+                    "delete-head-branches",
+                    "Auto-delete head branches on merge",
+                    "info",
+                    "Field hidden from non-admin token (expected for scoped App token).",
+                )
+            )
+
+        # Security & analysis block (visible to admin tokens)
+        sec = repo_data.get("security_and_analysis") or {}
+        if sec:
+            ss = (sec.get("secret_scanning") or {}).get("status")
+            pp = (sec.get("secret_scanning_push_protection") or {}).get("status")
+            items.append(
+                AuditItem(
+                    "secret-scanning",
+                    "GitHub Secret Scanning & Push Protection",
+                    "pass" if ss == "enabled" and pp == "enabled" else "fail",
+                    f"secret_scanning={ss}, push_protection={pp}",
+                )
+            )
+    except GitHubAPIError as exc:
+        items.append(
+            AuditItem("repo-access", "Repository reachable", "fail", str(exc))
+        )
+        return RepoAuditReport(repo, tier, audited_at, 0, len(items), items)
+
+    # 2. Required control-plane files
+    for file_path, item_id, label in (
+        ("CODEOWNERS", "file-codeowners", "CODEOWNERS present"),
+        ("AGENTS.md", "file-agents", "AGENTS.md guardrails present"),
+        (".gates/security-policy.json", "file-policy", ".gates/security-policy.json present"),
+    ):
+        try:
+            github_request(
+                "GET", f"/repos/{repo}/contents/{file_path}", token=token, api_base=api_base
+            )
+            items.append(AuditItem(item_id, label, "pass", f"Found {file_path}"))
+        except GitHubAPIError as exc:
+            if exc.status == 404:
+                if file_path == ".gates/security-policy.json" and tier == "3":
+                    items.append(
+                        AuditItem(
+                            item_id,
+                            label,
+                            "info",
+                            "Optional for tier-3 when inheriting central platform-gates default policy.",
+                        )
+                    )
+                else:
+                    items.append(AuditItem(item_id, label, "fail", f"Missing {file_path}"))
+            else:
+                items.append(AuditItem(item_id, label, "warn", f"HTTP {exc.status}: {exc.message}"))
+
+    # 3. Workflows directory present
+    try:
+        _, wf_list = github_request(
+            "GET", f"/repos/{repo}/contents/.github/workflows", token=token, api_base=api_base
+        )
+        wf_names = [w.get("name", "") for w in wf_list if isinstance(w, dict)] if isinstance(wf_list, list) else []
+        items.append(
+            AuditItem(
+                "workflows-present",
+                "CI gate workflows present",
+                "pass" if wf_names else "fail",
+                f"Found {len(wf_names)} workflow(s): {', '.join(wf_names)}" if wf_names else "No workflows found",
+            )
+        )
+    except GitHubAPIError as exc:
+        items.append(
+            AuditItem(
+                "workflows-present",
+                "CI gate workflows present",
+                "fail" if exc.status == 404 else "warn",
+                "No .github/workflows directory" if exc.status == 404 else f"HTTP {exc.status}",
+            )
+        )
+
+    # 4. Branch protection check (readable on public repos or with admin token)
+    try:
+        _, branch_data = github_request(
+            "GET", f"/repos/{repo}/branches/{branch}", token=token, api_base=api_base
+        )
+        protected = bool(branch_data.get("protected"))
+        prot = branch_data.get("protection") or {}
+        req_checks = (prot.get("required_status_checks") or {}).get("contexts") or []
+        if not protected:
+            items.append(
+                AuditItem(
+                    "branch-protection",
+                    f"Branch protection on {branch}",
+                    "fail",
+                    f"{branch} is NOT protected!",
+                )
+            )
+        else:
+            expected_checks = set(tier_cfg["required_checks"])
+            found_checks = set(req_checks)
+
+            def _check_satisfied(expected: str) -> bool:
+                return expected in found_checks or any(
+                    fc.endswith(f" / {expected}") for fc in found_checks
+                )
+
+            missing = sorted(c for c in expected_checks if not _check_satisfied(c))
+            if not req_checks:
+                items.append(
+                    AuditItem(
+                        "branch-protection",
+                        f"Branch protection on {branch}",
+                        "pass",
+                        f"{branch} is protected (detailed check list requires owner token to inspect).",
+                    )
+                )
+            elif missing:
+                items.append(
+                    AuditItem(
+                        "branch-protection",
+                        f"Branch protection on {branch}",
+                        "warn",
+                        f"{branch} protected with {len(req_checks)} check(s); missing for {tier_cfg['id']}: {', '.join(missing)}",
+                    )
+                )
+            else:
+                items.append(
+                    AuditItem(
+                        "branch-protection",
+                        f"Branch protection on {branch}",
+                        "pass",
+                        f"{branch} protected with {len(req_checks)} check(s) covering all {len(expected_checks)} {tier_cfg['id']} requirements.",
+                    )
+                )
+    except GitHubAPIError as exc:
+        items.append(
+            AuditItem(
+                "branch-protection",
+                f"Branch protection on {branch}",
+                "warn",
+                f"Could not read branch info: HTTP {exc.status}",
+            )
+        )
+
+    scorable = [i for i in items if i.status != "info"]
+    score = sum(1 for i in scorable if i.status == "pass")
+    return RepoAuditReport(
+        repo=repo,
+        tier=tier_cfg["id"],
+        audited_at=audited_at,
+        score=score,
+        total=len(scorable),
+        items=items,
+    )

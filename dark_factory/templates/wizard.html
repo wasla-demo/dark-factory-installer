@@ -1,0 +1,818 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="df-csrf" content="__CSRF_TOKEN__" />
+<title>Dark Factory Setup Wizard</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #12192e;
+    --panel-2: #18223d;
+    --border: #263459;
+    --text: #e6edf7;
+    --muted: #93a4c3;
+    --accent: #4f8cff;
+    --accent-2: #22d3ee;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    background: radial-gradient(circle at top right, #182548 0%, var(--bg) 55%);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    padding: 28px 18px 48px;
+  }
+  .shell {
+    width: 100%;
+    max-width: 1040px;
+    background: rgba(18, 25, 46, 0.92);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    overflow: hidden;
+    box-shadow: 0 24px 64px rgba(0,0,0,0.45);
+    display: grid;
+    grid-template-columns: 270px 1fr;
+    min-height: 680px;
+  }
+  @media (max-width: 820px) {
+    .shell { grid-template-columns: 1fr; }
+  }
+  .sidebar {
+    background: #0e1427;
+    border-right: 1px solid var(--border);
+    padding: 26px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .logo {
+    width: 40px;
+    height: 40px;
+    border-radius: 11px;
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+    display: grid;
+    place-items: center;
+    font-weight: 800;
+    color: #06101f;
+    font-size: 18px;
+  }
+  .brand h1 { font-size: 16px; margin: 0; }
+  .brand p { font-size: 12px; margin: 2px 0 0; color: var(--muted); }
+  .steps { display: flex; flex-direction: column; gap: 8px; }
+  .step-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 11px;
+    color: var(--muted);
+    padding: 11px 12px;
+    text-align: left;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 13.5px;
+    transition: 0.15s ease;
+  }
+  .step-btn:hover { background: rgba(79,140,255,0.08); color: var(--text); }
+  .step-btn.active {
+    background: rgba(79,140,255,0.16);
+    border-color: rgba(79,140,255,0.45);
+    color: #fff;
+    font-weight: 600;
+  }
+  .step-num {
+    width: 24px; height: 24px; border-radius: 50%;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    display: grid; place-items: center;
+    font-size: 12px; font-weight: 700; flex-shrink: 0;
+  }
+  .step-btn.active .step-num { background: var(--accent); color: #051126; border-color: transparent; }
+  .step-btn.done .step-num { background: var(--green); color: #04200e; border-color: transparent; }
+  .company-box {
+    margin-top: auto;
+    padding: 12px;
+    border-radius: 12px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .company-box label { display: block; color: var(--muted); margin-bottom: 6px; font-weight: 600; }
+  .main { padding: 30px 34px; display: flex; flex-direction: column; gap: 20px; }
+  .banner {
+    padding: 12px 15px;
+    border-radius: 11px;
+    font-size: 13.5px;
+    display: none;
+  }
+  .banner.show { display: block; }
+  .banner.ok { background: rgba(34,197,94,0.12); border: 1px solid rgba(34,197,94,0.4); color: #bbf7d0; }
+  .banner.err { background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.45); color: #fecaca; }
+  .pane { display: none; flex-direction: column; gap: 18px; }
+  .pane.active { display: flex; }
+  h2 { margin: 0; font-size: 22px; }
+  .sub { margin: 4px 0 0; color: var(--muted); font-size: 14px; line-height: 1.5; }
+  .card {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+  }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 640px) { .grid-2 { grid-template-columns: 1fr; } }
+  .field { display: flex; flex-direction: column; gap: 6px; }
+  .field label { font-size: 12.5px; color: var(--muted); font-weight: 600; }
+  input, select {
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: #0d1428;
+    color: var(--text);
+    font-size: 14px;
+  }
+  input:focus, select:focus { outline: none; border-color: var(--accent); }
+  .perms { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .pill {
+    font-size: 12px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: #0d1428;
+  }
+  .pill.allow { border-color: rgba(34,197,94,0.45); color: #86efac; }
+  .pill.deny { border-color: rgba(239,68,68,0.45); color: #fca5a5; }
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  button.primary {
+    background: linear-gradient(135deg, var(--accent), #3b82f6);
+    color: #fff;
+    border: none;
+    padding: 11px 18px;
+    border-radius: 10px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button.primary:hover { filter: brightness(1.08); }
+  button.success {
+    background: linear-gradient(135deg, #16a34a, #22c55e);
+    color: #041c0c;
+    border: none;
+    padding: 11px 18px;
+    border-radius: 10px;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  button.success:hover { filter: brightness(1.07); }
+  button.secondary {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 10px 16px;
+    border-radius: 10px;
+    font-size: 13.5px;
+    cursor: pointer;
+  }
+  button.secondary:hover { border-color: var(--accent); }
+  .check-list { display: flex; flex-direction: column; gap: 10px; }
+  .check-row {
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: #0e1529;
+    border: 1px solid var(--border);
+  }
+  .badge {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    padding: 3px 8px;
+    border-radius: 6px;
+    flex-shrink: 0;
+  }
+  .badge.pass { background: rgba(34,197,94,0.18); color: #86efac; }
+  .badge.fail { background: rgba(239,68,68,0.2); color: #fca5a5; }
+  .badge.warn { background: rgba(245,158,11,0.2); color: #fde68a; }
+  .badge.skip, .badge.info { background: rgba(148,163,184,0.18); color: #cbd5e1; }
+  .check-title { font-weight: 600; font-size: 13.5px; }
+  .check-detail { font-size: 12.5px; color: var(--muted); margin-top: 3px; word-break: break-word; }
+  pre {
+    background: #0a1020;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+    overflow-x: auto;
+    font-size: 12px;
+    color: #dbeafe;
+    max-height: 300px;
+  }
+  .tiny { font-size: 12px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="logo">DF</div>
+      <div>
+        <h1>Dark Factory Setup</h1>
+        <p>Multi-Company Installer v0.1</p>
+      </div>
+    </div>
+
+    <nav class="steps">
+      <button class="step-btn active" data-step="company" onclick="goStep('company')">
+        <span class="step-num">1</span> Company &amp; 1-Click App
+      </button>
+      <button class="step-btn" data-step="install" onclick="goStep('install')">
+        <span class="step-num">2</span> Install on Selected Repos
+      </button>
+      <button class="step-btn" data-step="verify" onclick="goStep('verify')">
+        <span class="step-num">3</span> Live Security Proof
+      </button>
+      <button class="step-btn" data-step="onboard" onclick="goStep('onboard')">
+        <span class="step-num">4</span> Onboard &amp; Audit Repo
+      </button>
+    </nav>
+
+    <div class="company-box">
+      <label for="activeCompany">Active Company Profile</label>
+      <select id="activeCompany" onchange="selectCompany(this.value)">
+        <option value="">— Create new company —</option>
+      </select>
+      <div id="companyMeta" class="tiny" style="margin-top:8px;">
+        Keys saved locally in <code>__CONFIG_ROOT__</code> (0600).
+      </div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div id="banner" class="banner"></div>
+
+    <!-- STEP 1: COMPANY & 1-CLICK APP MANIFEST -->
+    <section class="pane active" id="pane-company">
+      <div>
+        <h2>Step 1 — Register a Company's AI Agent App (1 Click)</h2>
+        <p class="sub">
+          Each company gets its own isolated GitHub App so credentials never cross company boundaries.
+          Clicking the button below pre-fills every permission on GitHub automatically and saves the private key locally with <code>chmod 600</code>.
+        </p>
+      </div>
+
+      <div class="card">
+        <div class="grid-2">
+          <div class="field">
+            <label for="fSlug">Company Slug (local profile name)</label>
+            <input id="fSlug" placeholder="wasla-demo" value="wasla-demo" />
+          </div>
+          <div class="field">
+            <label for="fOwner">GitHub Account or Organization</label>
+            <input id="fOwner" placeholder="wasla-demo" value="wasla-demo" />
+          </div>
+          <div class="field">
+            <label for="fAccountType">Account Type</label>
+            <select id="fAccountType">
+              <option value="personal">Personal GitHub Account</option>
+              <option value="organization">GitHub Organization</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fAppName">GitHub App Name (must be globally unique)</label>
+            <input id="fAppName" placeholder="wasla-demo-df-coder" value="wasla-demo-df-coder" />
+          </div>
+        </div>
+
+        <div style="margin-top:16px;">
+          <div class="tiny" style="font-weight:600;">Enforced Least-Privilege Permissions (hard-coded in Manifest):</div>
+          <div class="perms">
+            <span class="pill allow">✓ Contents: Read &amp; Write</span>
+            <span class="pill allow">✓ Pull Requests: Read &amp; Write</span>
+            <span class="pill allow">✓ Checks: Read-only</span>
+            <span class="pill allow">✓ Owner-Only App (Private)</span>
+            <span class="pill deny">✗ Workflows: No Access</span>
+            <span class="pill deny">✗ Administration: No Access</span>
+            <span class="pill deny">✗ Secrets / Environments: No Access</span>
+          </div>
+        </div>
+
+        <div class="actions" style="margin-top:18px;">
+          <button class="primary" onclick="launchManifest()">Create GitHub App on GitHub →</button>
+          <span class="tiny">Sign into GitHub as the company owner first.</span>
+        </div>
+      </div>
+
+      <form id="manifestForm" method="POST" style="display:none;">
+        <input type="hidden" name="manifest" id="manifestInput" />
+      </form>
+    </section>
+
+    <!-- STEP 2: INSTALL ON REPOS -->
+    <section class="pane" id="pane-install">
+      <div>
+        <h2>Step 2 — Install App on Selected Repositories Only</h2>
+        <p class="sub">
+          Install your company's new GitHub App on <strong>Only select repositories</strong> (for example <code>dark-factory-store</code>).
+          Never select private <code>*-holdout</code> acceptance test repositories!
+        </p>
+      </div>
+
+      <div class="card" id="installCard">
+        <div id="installInfo" class="tiny">Select or create a company in Step 1 first.</div>
+        <div class="actions" style="margin-top:14px;">
+          <button class="primary" id="btnOpenInstall" onclick="openInstallPage()">Open GitHub Install Page →</button>
+          <button class="secondary" onclick="syncInstallation()">Refresh Installation Status</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- STEP 3: LIVE SECURITY PROOF -->
+    <section class="pane" id="pane-verify">
+      <div>
+        <h2>Step 3 — Live Security Boundary Proof</h2>
+        <p class="sub">
+          Mints a real 1-hour repository-scoped App token and proves directly against GitHub that the AI agent
+          cannot read holdout tests, cannot modify <code>.github/workflows/</code>, and cannot push directly to <code>main</code>.
+        </p>
+      </div>
+
+      <div class="card">
+        <div class="grid-2">
+          <div class="field">
+            <label for="pRepo">Target Repository (owner/repo)</label>
+            <input id="pRepo" placeholder="wasla-demo/dark-factory-store" />
+          </div>
+          <div class="field">
+            <label for="pHoldout">Private Holdout Repository (optional)</label>
+            <input id="pHoldout" placeholder="wasla-demo/dark-factory-holdout" />
+          </div>
+        </div>
+        <div class="actions" style="margin-top:14px;">
+          <button class="primary" onclick="runProof()">Run Live Security Proof ✓</button>
+          <button class="secondary" onclick="goStep('onboard')">Next: Onboard &amp; Audit →</button>
+        </div>
+      </div>
+
+      <div id="proofOutput" class="check-list"></div>
+    </section>
+
+    <!-- STEP 4: ONBOARD, PROVISION & AUDIT -->
+    <section class="pane" id="pane-onboard">
+      <div>
+        <h2>Step 4 — Zero-Click Provision, Lock &amp; Audit Any Repo</h2>
+        <p class="sub">
+          Use a separate <strong>Owner-Only Provisioner App</strong> (<code>&lt;company&gt;-df-admin</code>, never exposed to AI coding agents)
+          to automatically open the onboarding PR, enable Dependabot + Secret Scanning + SHA pinning, lock <code>main</code> with exact required checks, and verify by read-back — zero manual GitHub Settings clicking.
+        </p>
+      </div>
+
+      <div class="card" id="provisionerCard">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+          <div>
+            <strong style="font-size:14.5px;">Owner Provisioner App (Zero-Click Admin Engine)</strong>
+            <div id="provisionerInfo" class="tiny" style="margin-top:4px;">Select a company first.</div>
+          </div>
+          <span id="provisionerBadge" class="badge info">Not Configured</span>
+        </div>
+        <div class="perms" style="margin-top:10px;">
+          <span class="pill allow">✓ Separate Owner-Only Key (owner-provisioner.pem 0600)</span>
+          <span class="pill allow">✓ Admin + Workflows + Contents + PRs</span>
+          <span class="pill deny">✗ Never Exposed to AI Coding Agents</span>
+          <span class="pill deny">✗ Secrets / Environments: No Access</span>
+        </div>
+        <div class="actions" style="margin-top:14px;">
+          <button class="primary" id="btnCreateProvisioner" onclick="launchProvisionerManifest()">1-Click Create Owner Provisioner App →</button>
+          <button class="primary" id="btnInstallProvisioner" style="display:none;" onclick="openAdminInstallPage()">Install Provisioner App on GitHub →</button>
+          <button class="secondary" id="btnSyncProvisioner" style="display:none;" onclick="syncAdminInstallation()">Refresh Provisioner Status</button>
+          <span id="provisionerHint" class="tiny">Tip: install Provisioner on <strong>All repositories</strong> so future repos need zero GitHub UI visits.</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="grid-2">
+          <div class="field">
+            <label for="oRepo">Repository (owner/repo)</label>
+            <input id="oRepo" placeholder="wasla-demo/new-repo" />
+          </div>
+          <div class="field">
+            <label for="oTier">Security Tier</label>
+            <select id="oTier">
+              <option value="1">Tier 1 — Production Critical (9 central / 10 standalone + holdout)</option>
+              <option value="2">Tier 2 — Standard Service / API (8 central / 7 standalone)</option>
+              <option value="3" selected>Tier 3 — Static Site / Docs (&lt;60s, 5 central checks)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="oOwners">CODEOWNERS Handles</label>
+            <input id="oOwners" placeholder="@wasla-demo @qbizns" value="@wasla-demo" />
+          </div>
+          <div class="field">
+            <label for="oCentral">Central platform-gates Repo (recommended)</label>
+            <input id="oCentral" placeholder="wasla-demo/platform-gates" />
+          </div>
+        </div>
+        <label class="tiny" style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer;">
+          <input type="checkbox" id="oLockOnly" style="width:auto;" />
+          Lockdown only (skip creating PR scaffold files — only harden settings &amp; lock <code>main</code>)
+        </label>
+        <div class="actions" style="margin-top:14px;">
+          <button class="success" onclick="runProvision()">1-Click Provision &amp; Lock Repo ⚡</button>
+          <button class="primary" onclick="runAudit()">Audit Live Repo</button>
+          <button class="secondary" onclick="generateScaffold()">Preview Files Only</button>
+        </div>
+      </div>
+
+      <div id="provisionOutput" class="check-list"></div>
+      <div id="auditOutput" class="check-list"></div>
+      <div id="scaffoldOutput"></div>
+    </section>
+  </main>
+</div>
+
+<script>
+const CSRF = document.querySelector('meta[name="df-csrf"]').content;
+let STATE = { companies: [], tiers: {} };
+let ACTIVE = null;
+
+function showBanner(msg, type = 'ok') {
+  const b = document.getElementById('banner');
+  b.textContent = msg;
+  b.className = 'banner show ' + type;
+}
+function clearBanner() {
+  document.getElementById('banner').className = 'banner';
+}
+
+function goStep(step) {
+  document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
+  document.querySelectorAll('.step-btn').forEach(b => b.classList.remove('active'));
+  const pane = document.getElementById('pane-' + step);
+  const btn = document.querySelector(`.step-btn[data-step="${step}"]`);
+  if (pane) pane.classList.add('active');
+  if (btn) btn.classList.add('active');
+}
+
+async function apiPost(url, payload) {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-DF-CSRF': CSRF },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+function selectCompany(slug) {
+  ACTIVE = STATE.companies.find(c => c.slug === slug) || null;
+  document.getElementById('activeCompany').value = ACTIVE ? ACTIVE.slug : '';
+  renderCompanyContext();
+}
+
+function renderCompanyContext() {
+  const meta = document.getElementById('companyMeta');
+  const installInfo = document.getElementById('installInfo');
+  const step1 = document.querySelector('.step-btn[data-step="company"]');
+  const step2 = document.querySelector('.step-btn[data-step="install"]');
+  const step3 = document.querySelector('.step-btn[data-step="verify"]');
+  const step4 = document.querySelector('.step-btn[data-step="onboard"]');
+  [step1, step2, step3, step4].forEach(s => s.classList.remove('done'));
+
+  if (!ACTIVE) {
+    meta.innerHTML = 'No company selected. Create one in Step 1.';
+    installInfo.innerHTML = 'Create a GitHub App in Step 1 first.';
+    renderProvisionerStatus();
+    return;
+  }
+  if (ACTIVE.app_id && ACTIVE.has_private_key) step1.classList.add('done');
+  if (ACTIVE.installation_id) step2.classList.add('done');
+  if (ACTIVE.last_proof_passed) step3.classList.add('done');
+  if (ACTIVE.last_audit_passed) step4.classList.add('done');
+
+  const provLine = ACTIVE.admin_app_id && ACTIVE.admin_installation_id && ACTIVE.has_admin_private_key
+    ? `Provisioner: ✓ <code>${ACTIVE.admin_app_id}</code> (${(ACTIVE.admin_repositories || []).length} repos)`
+    : (ACTIVE.admin_app_id ? `Provisioner: install pending` : `Provisioner: not set up`);
+
+  meta.innerHTML =
+    `<strong>${ACTIVE.owner}</strong> (${ACTIVE.account_type})<br/>` +
+    `Coder App: <code>${ACTIVE.app_id || 'pending'}</code> · Key: ${ACTIVE.has_private_key ? '✓ 0600' : 'missing'}<br/>` +
+    `Install ID: <code>${ACTIVE.installation_id || 'not installed'}</code> · Repos: ${(ACTIVE.repositories || []).length}<br/>` +
+    provLine;
+
+  const reposHtml = (ACTIVE.repositories || []).length
+    ? 'Granted repos: ' + ACTIVE.repositories.map(r => `<code>${r}</code>`).join(', ')
+    : 'No repositories installed yet.';
+
+  installInfo.innerHTML =
+    `App: <strong>${ACTIVE.app_name || ACTIVE.app_slug}</strong> (ID <code>${ACTIVE.app_id}</code>)<br/>` +
+    `${reposHtml}`;
+
+  if ((ACTIVE.repositories || []).length) {
+    const firstRepo = ACTIVE.repositories[0];
+    if (!document.getElementById('pRepo').value) document.getElementById('pRepo').value = firstRepo;
+    if (!document.getElementById('oRepo').value) document.getElementById('oRepo').value = firstRepo;
+    if (!document.getElementById('pHoldout').value && firstRepo.endsWith('-store')) {
+      document.getElementById('pHoldout').value = firstRepo.replace(/-store$/, '-holdout');
+    }
+  }
+  if (ACTIVE.default_codeowners && ACTIVE.default_codeowners.length) {
+    document.getElementById('oOwners').value = ACTIVE.default_codeowners.join(' ');
+  } else if (ACTIVE.owner) {
+    document.getElementById('oOwners').value = '@' + ACTIVE.owner;
+  }
+  if (ACTIVE.central_gate_repo && !document.getElementById('oCentral').value) {
+    document.getElementById('oCentral').value = ACTIVE.central_gate_repo;
+  }
+  renderProvisionerStatus();
+}
+
+function renderProvisionerStatus() {
+  const info = document.getElementById('provisionerInfo');
+  const badge = document.getElementById('provisionerBadge');
+  const btnCreate = document.getElementById('btnCreateProvisioner');
+  const btnInstall = document.getElementById('btnInstallProvisioner');
+  const btnSync = document.getElementById('btnSyncProvisioner');
+  if (!ACTIVE) {
+    info.textContent = 'Select or create a company in Step 1 first.';
+    badge.className = 'badge info';
+    badge.textContent = 'Not Configured';
+    btnCreate.style.display = 'inline-block';
+    btnInstall.style.display = 'none';
+    btnSync.style.display = 'none';
+    return;
+  }
+  const hasApp = !!(ACTIVE.admin_app_id && ACTIVE.has_admin_private_key);
+  const hasInstall = !!(hasApp && ACTIVE.admin_installation_id);
+  if (hasInstall) {
+    badge.className = 'badge pass';
+    badge.textContent = 'Ready';
+    info.innerHTML =
+      `App: <strong>${ACTIVE.admin_app_name || ACTIVE.admin_app_slug}</strong> (ID <code>${ACTIVE.admin_app_id}</code>, Install <code>${ACTIVE.admin_installation_id}</code>) · ` +
+      `Accessible repos: <strong>${(ACTIVE.admin_repositories || []).length}</strong>`;
+    btnCreate.style.display = 'none';
+    btnInstall.style.display = 'inline-block';
+    btnInstall.textContent = 'Manage Provisioner Repos on GitHub →';
+    btnInstall.className = 'secondary';
+    btnSync.style.display = 'inline-block';
+  } else if (hasApp) {
+    badge.className = 'badge warn';
+    badge.textContent = 'Install Pending';
+    info.innerHTML =
+      `App <strong>${ACTIVE.admin_app_name || ACTIVE.admin_app_slug}</strong> (ID <code>${ACTIVE.admin_app_id}</code>) created &amp; key saved (0600). Now install it on your account/org.`;
+    btnCreate.style.display = 'none';
+    btnInstall.style.display = 'inline-block';
+    btnInstall.textContent = 'Install Provisioner App on GitHub →';
+    btnInstall.className = 'primary';
+    btnSync.style.display = 'inline-block';
+  } else {
+    badge.className = 'badge info';
+    badge.textContent = 'Not Configured';
+    info.innerHTML = `Create a separate <code>${ACTIVE.slug}-df-admin</code> App in 1 click to enable zero-click repo provisioning &amp; lockdown.`;
+    btnCreate.style.display = 'inline-block';
+    btnCreate.textContent = `1-Click Create ${ACTIVE.slug}-df-admin App →`;
+    btnInstall.style.display = 'none';
+    btnSync.style.display = 'none';
+  }
+}
+
+async function refreshState(selectSlug) {
+  const res = await fetch('/api/state');
+  STATE = await res.json();
+  const sel = document.getElementById('activeCompany');
+  sel.innerHTML = '<option value="">— Create new company —</option>';
+  for (const c of STATE.companies) {
+    const opt = document.createElement('option');
+    opt.value = c.slug;
+    opt.textContent = `${c.slug} (${c.owner}${c.installation_id ? ' ✓' : ''})`;
+    sel.appendChild(opt);
+  }
+  if (selectSlug) {
+    selectCompany(selectSlug);
+  } else if (STATE.companies.length && !ACTIVE) {
+    selectCompany(STATE.companies[0].slug);
+  } else {
+    renderCompanyContext();
+  }
+}
+
+async function launchManifest() {
+  clearBanner();
+  try {
+    const data = await apiPost('/api/manifest/prepare', {
+      slug: document.getElementById('fSlug').value,
+      owner: document.getElementById('fOwner').value,
+      account_type: document.getElementById('fAccountType').value,
+      app_name: document.getElementById('fAppName').value,
+    });
+    const form = document.getElementById('manifestForm');
+    form.action = data.action_url;
+    document.getElementById('manifestInput').value = data.manifest_json;
+    form.submit();
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+function openInstallPage() {
+  if (!ACTIVE || !ACTIVE.install_url) {
+    showBanner('Register a GitHub App in Step 1 first.', 'err');
+    return;
+  }
+  window.location.href = ACTIVE.install_url;
+}
+
+async function syncInstallation() {
+  if (!ACTIVE) return showBanner('Select a company first.', 'err');
+  clearBanner();
+  try {
+    await apiPost('/api/company/sync', { company: ACTIVE.slug });
+    await refreshState(ACTIVE.slug);
+    showBanner('Synced installation & repository list from GitHub.', 'ok');
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+function renderChecks(containerId, items) {
+  const el = document.getElementById(containerId);
+  el.innerHTML = items.map(c => `
+    <div class="check-row">
+      <span class="badge ${c.status}">${c.status}</span>
+      <div>
+        <div class="check-title">${c.title}</div>
+        <div class="check-detail">${c.detail}</div>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function runProof() {
+  if (!ACTIVE) return showBanner('Select an installed company first.', 'err');
+  clearBanner();
+  showBanner('Running live permission-boundary proofs against GitHub...', 'ok');
+  try {
+    const report = await apiPost('/api/prove', {
+      company: ACTIVE.slug,
+      repo: document.getElementById('pRepo').value,
+      holdout_repo: document.getElementById('pHoldout').value,
+      run_write_probes: true,
+    });
+    renderChecks('proofOutput', report.checks);
+    await refreshState(ACTIVE.slug);
+    showBanner(
+      report.passed
+        ? 'ALL SECURITY BOUNDARY PROOFS PASSED — AI agent identity is provably isolated!'
+        : 'One or more security proofs FAILED — review the items below.',
+      report.passed ? 'ok' : 'err'
+    );
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+async function launchProvisionerManifest() {
+  if (!ACTIVE) return showBanner('Select or create a company in Step 1 first.', 'err');
+  clearBanner();
+  try {
+    const data = await apiPost('/api/manifest/prepare', {
+      slug: ACTIVE.slug,
+      owner: ACTIVE.owner,
+      account_type: ACTIVE.account_type,
+      role: 'admin',
+      app_name: ACTIVE.slug + '-df-admin',
+    });
+    const form = document.getElementById('manifestForm');
+    form.action = data.action_url;
+    document.getElementById('manifestInput').value = data.manifest_json;
+    form.submit();
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+function openAdminInstallPage() {
+  if (!ACTIVE || !ACTIVE.admin_install_url) {
+    showBanner('Create the Owner Provisioner App first.', 'err');
+    return;
+  }
+  window.location.href = ACTIVE.admin_install_url;
+}
+
+async function syncAdminInstallation() {
+  if (!ACTIVE) return showBanner('Select a company first.', 'err');
+  clearBanner();
+  try {
+    await apiPost('/api/company/sync-admin', { company: ACTIVE.slug });
+    await refreshState(ACTIVE.slug);
+    showBanner('Synced Owner Provisioner App installation from GitHub.', 'ok');
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+async function runProvision() {
+  if (!ACTIVE) return showBanner('Select a company first.', 'err');
+  clearBanner();
+  showBanner('Provisioning & locking repository via Owner Provisioner App...', 'ok');
+  try {
+    const report = await apiPost('/api/provision', {
+      company: ACTIVE.slug,
+      repo: document.getElementById('oRepo').value,
+      tier: document.getElementById('oTier').value,
+      codeowners: document.getElementById('oOwners').value,
+      central_gate_repo: document.getElementById('oCentral').value,
+      lock_only: document.getElementById('oLockOnly').checked,
+    });
+    renderChecks('provisionOutput', report.steps);
+    if (report.pull_request_url) {
+      const prCard = document.createElement('div');
+      prCard.className = 'card';
+      prCard.innerHTML =
+        `<strong>Onboarding PR Opened:</strong> ` +
+        `<a href="${report.pull_request_url}" target="_blank" rel="noopener" style="color:var(--accent-2);">${report.pull_request_url}</a>`;
+      document.getElementById('provisionOutput').prepend(prCard);
+    }
+    await refreshState(ACTIVE.slug);
+    showBanner(
+      report.passed
+        ? `Provision & lockdown VERIFIED on ${report.repo} (${report.tier}, ${report.required_checks.length} checks enforced)!`
+        : `Provisioning completed with failures on ${report.repo} — review the steps below.`,
+      report.passed ? 'ok' : 'err'
+    );
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+async function runAudit() {
+  if (!ACTIVE) return showBanner('Select an installed company first.', 'err');
+  clearBanner();
+  try {
+    const report = await apiPost('/api/audit', {
+      company: ACTIVE.slug,
+      repo: document.getElementById('oRepo').value,
+      tier: document.getElementById('oTier').value,
+    });
+    renderChecks('auditOutput', report.items);
+    await refreshState(ACTIVE.slug);
+    showBanner(`Audit complete: ${report.score} / ${report.total} checks passing (${report.tier}).`, report.score === report.total ? 'ok' : 'err');
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+async function generateScaffold() {
+  clearBanner();
+  try {
+    const data = await apiPost('/api/onboard/generate', {
+      repo: document.getElementById('oRepo').value,
+      tier: document.getElementById('oTier').value,
+      codeowners: document.getElementById('oOwners').value,
+      central_gate_repo: document.getElementById('oCentral').value,
+    });
+    const out = document.getElementById('scaffoldOutput');
+    out.innerHTML = Object.entries(data.files).map(([name, content]) => `
+      <div class="card" style="margin-top:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+          <strong><code>${name}</code></strong>
+          <button class="secondary" onclick='navigator.clipboard.writeText(${JSON.stringify(content)})'>Copy</button>
+        </div>
+        <pre>${content.replace(/[<>&]/g, ch => ({'<':'&lt;','>':'&gt;','&':'&amp;'}[ch]))}</pre>
+      </div>
+    `).join('');
+    showBanner(`Generated ${Object.keys(data.files).length} onboarding files + lockdown script.`, 'ok');
+  } catch (err) {
+    showBanner(err.message, 'err');
+  }
+}
+
+(async function init() {
+  const params = new URLSearchParams(window.location.search);
+  const comp = params.get('company');
+  await refreshState(comp);
+  if (params.get('error')) showBanner(params.get('error'), 'err');
+  else if (params.get('created')) showBanner('GitHub App created & private key saved securely (chmod 600)! Now install it on selected repos.', 'ok');
+  else if (params.get('installed')) showBanner('GitHub App installed & synced! Run the Live Security Proof below.', 'ok');
+  else if (params.get('admin_created')) showBanner('Owner Provisioner App created & saved securely (owner-provisioner.pem, 0600)! Now click Install Provisioner App below.', 'ok');
+  else if (params.get('admin_installed')) showBanner('Owner Provisioner App installed & ready! You can now 1-click provision & lock any repo below.', 'ok');
+  if (params.get('step')) goStep(params.get('step'));
+})();
+</script>
+</body>
+</html>

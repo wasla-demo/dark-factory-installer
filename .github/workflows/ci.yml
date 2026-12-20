@@ -1,0 +1,36 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: unit tests & syntax check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Python unittest suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Validate Wizard UI JavaScript syntax
+        run: |
+          python3 - <<'PY'
+          import re, subprocess, tempfile
+          html = open("dark_factory/templates/wizard.html", encoding="utf-8").read()
+          js = re.search(r"<script>(.*)</script>", html, re.S).group(1)
+          with tempfile.NamedTemporaryFile(suffix=".js", mode="w", encoding="utf-8", delete=False) as fh:
+              fh.write(js)
+              path = fh.name
+          subprocess.run(["node", "--check", path], check=True)
+          print("Wizard JS syntax OK")
+          PY

@@ -1,0 +1,638 @@
+"""Localhost-only 'Windows 11'-style setup wizard server for Dark Factory.
+
+Security properties:
+- Binds strictly to 127.0.0.1 (never exposed to LAN).
+- Enforces CSRF tokens on all POST API endpoints and OAuth-style state nonces
+  on the GitHub App Manifest callback.
+- Never returns PEM private keys or raw installation tokens over HTTP.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import threading
+import urllib.parse
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from .config import CompanyProfile, ConfigStore, validate_slug
+from .github_app import (
+    GITHUB_API_BASE,
+    GitHubAPIError,
+    build_app_manifest,
+    build_provisioner_app_manifest,
+    convert_manifest_code,
+    list_installation_repositories,
+    list_installations,
+    manifest_registration_url,
+    mint_installation_token,
+)
+from .onboard import TIERS, audit_repository, build_scaffold_files, write_scaffold_to_directory
+from .proof import run_security_proof
+from .provision import provision_repository
+
+TEMPLATE_PATH = Path(__file__).parent / "templates" / "wizard.html"
+
+
+class WizardState:
+    """Thread-safe in-memory state for a running local wizard session."""
+
+    def __init__(
+        self,
+        store: ConfigStore,
+        *,
+        port: int = 4199,
+        api_base: str = GITHUB_API_BASE,
+    ) -> None:
+        self.store = store
+        self.port = port
+        self.api_base = api_base
+        self.csrf_token = secrets.token_urlsafe(24)
+        self._lock = threading.Lock()
+        self.pending_manifests: dict[str, dict[str, str]] = {}
+        self.last_company: str | None = None
+
+    @property
+    def base_url(self) -> str:
+        return f"http://127.0.0.1:{self.port}"
+
+    def register_pending(
+        self, slug: str, owner: str, account_type: str, *, role: str = "coder"
+    ) -> str:
+        state = secrets.token_urlsafe(20)
+        with self._lock:
+            self.pending_manifests[state] = {
+                "slug": slug,
+                "owner": owner,
+                "account_type": account_type,
+                "role": role,
+            }
+            self.last_company = slug
+        return state
+
+    def pop_pending(self, state: str) -> dict[str, str] | None:
+        with self._lock:
+            return self.pending_manifests.pop(state, None)
+
+    def sync_company_installation(
+        self, slug: str, installation_id: int | None = None
+    ) -> CompanyProfile:
+        profile = self.store.load_profile(slug)
+        key_path = self.store.key_path(slug)
+        if not profile.app_id or not key_path.is_file():
+            raise RuntimeError(f"Company {slug!r} does not have a registered App + key yet.")
+
+        if installation_id is not None:
+            profile.installation_id = int(installation_id)
+        else:
+            installs = list_installations(
+                profile.app_id, key_path, api_base=self.api_base
+            )
+            if installs:
+                # Prefer an installation whose account matches profile.owner.
+                matched = next(
+                    (
+                        i
+                        for i in installs
+                        if (i.get("account") or {}).get("login", "").lower()
+                        == profile.owner.lower()
+                    ),
+                    installs[0],
+                )
+                profile.installation_id = int(matched["id"])
+
+        if profile.installation_id:
+            minted = mint_installation_token(
+                profile.app_id,
+                key_path,
+                profile.installation_id,
+                api_base=self.api_base,
+            )
+            repos = list_installation_repositories(minted.token, api_base=self.api_base)
+            profile.repositories = sorted(
+                r.get("full_name", "") for r in repos if isinstance(r, dict) and r.get("full_name")
+            )
+            profile.permissions = dict(minted.permissions)
+
+        self.store.save_profile(profile)
+        return profile
+
+    def sync_admin_installation(
+        self, slug: str, installation_id: int | None = None
+    ) -> CompanyProfile:
+        profile = self.store.load_profile(slug)
+        key_path = self.store.admin_key_path(slug)
+        if not profile.admin_app_id or not key_path.is_file():
+            raise RuntimeError(
+                f"Company {slug!r} does not have a registered Owner Provisioner App + key yet."
+            )
+
+        if installation_id is not None:
+            profile.admin_installation_id = int(installation_id)
+        else:
+            installs = list_installations(
+                profile.admin_app_id, key_path, api_base=self.api_base
+            )
+            if installs:
+                matched = next(
+                    (
+                        i
+                        for i in installs
+                        if (i.get("account") or {}).get("login", "").lower()
+                        == profile.owner.lower()
+                    ),
+                    installs[0],
+                )
+                profile.admin_installation_id = int(matched["id"])
+
+        if profile.admin_installation_id:
+            minted = mint_installation_token(
+                profile.admin_app_id,
+                key_path,
+                profile.admin_installation_id,
+                api_base=self.api_base,
+            )
+            repos = list_installation_repositories(minted.token, api_base=self.api_base)
+            profile.admin_repositories = sorted(
+                r.get("full_name", "")
+                for r in repos
+                if isinstance(r, dict) and r.get("full_name")
+            )
+            profile.admin_permissions = dict(minted.permissions)
+
+        self.store.save_profile(profile)
+        return profile
+
+    def serialize_companies(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for p in self.store.list_companies():
+            d = p.to_dict()
+            d["has_private_key"] = self.store.has_private_key(p.slug)
+            d["install_url"] = (
+                f"https://github.com/apps/{p.app_slug}/installations/new"
+                if p.app_slug
+                else None
+            )
+            d["has_admin_private_key"] = self.store.has_admin_private_key(p.slug)
+            d["admin_install_url"] = (
+                f"https://github.com/apps/{p.admin_app_slug}/installations/new"
+                if p.admin_app_slug
+                else None
+            )
+            out.append(d)
+        return out
+
+
+def make_handler(wizard_state: WizardState):
+    class WizardHandler(BaseHTTPRequestHandler):
+        server_version = "DarkFactoryWizard/0.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            # Keep terminal quiet and avoid leaking query parameters.
+            return
+
+        def _send_json(self, payload: Any, status: int = 200) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _send_html(self, html: str, status: int = 200) -> None:
+            raw = html.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _redirect(self, location: str) -> None:
+            self.send_response(HTTPStatus.FOUND)
+            self.send_header("Location", location)
+            self.end_headers()
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 256_000:
+                raise ValueError("Request body too large.")
+            raw = self.rfile.read(length) if length else b"{}"
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON object expected.")
+            return data
+
+        def _check_csrf(self) -> bool:
+            header_tok = self.headers.get("X-DF-CSRF", "")
+            return secrets.compare_digest(header_tok, wizard_state.csrf_token)
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if parsed.path == "/":
+                html = TEMPLATE_PATH.read_text(encoding="utf-8")
+                html = html.replace("__CSRF_TOKEN__", wizard_state.csrf_token)
+                html = html.replace("__CONFIG_ROOT__", str(wizard_state.store.root))
+                self._send_html(html)
+                return
+
+            if parsed.path == "/api/state":
+                self._send_json(
+                    {
+                        "companies": wizard_state.serialize_companies(),
+                        "tiers": TIERS,
+                        "config_root": str(wizard_state.store.root),
+                    }
+                )
+                return
+
+            if parsed.path == "/callback/manifest":
+                code = (qs.get("code") or [""])[0]
+                state = (qs.get("state") or [""])[0]
+                pending = wizard_state.pop_pending(state)
+                if not code or not pending:
+                    self._redirect("/?error=Invalid+or+expired+GitHub+manifest+callback+state")
+                    return
+                try:
+                    converted = convert_manifest_code(
+                        code, api_base=wizard_state.api_base
+                    )
+                    slug = pending["slug"]
+                    role = pending.get("role", "coder")
+                    if role == "admin":
+                        wizard_state.store.save_admin_private_key(slug, converted["pem"])
+                        try:
+                            profile = wizard_state.store.load_profile(slug)
+                        except FileNotFoundError:
+                            profile = CompanyProfile(
+                                slug=slug,
+                                owner=pending["owner"],
+                                account_type=pending["account_type"],
+                            )
+                        profile.admin_app_id = int(converted["id"])
+                        profile.admin_app_slug = converted.get("slug")
+                        profile.admin_app_name = converted.get("name")
+                        profile.admin_app_html_url = converted.get("html_url")
+                        profile.admin_permissions = converted.get("permissions") or {}
+                        wizard_state.store.save_profile(profile)
+                        self._redirect(
+                            f"/?step=onboard&company={urllib.parse.quote(slug)}&admin_created=1"
+                        )
+                    else:
+                        wizard_state.store.save_private_key(slug, converted["pem"])
+                        try:
+                            profile = wizard_state.store.load_profile(slug)
+                        except FileNotFoundError:
+                            profile = CompanyProfile(
+                                slug=slug,
+                                owner=pending["owner"],
+                                account_type=pending["account_type"],
+                            )
+                        profile.owner = pending["owner"]
+                        profile.account_type = pending["account_type"]
+                        profile.app_id = int(converted["id"])
+                        profile.app_slug = converted.get("slug")
+                        profile.app_name = converted.get("name")
+                        profile.app_html_url = converted.get("html_url")
+                        profile.permissions = converted.get("permissions") or {}
+                        wizard_state.store.save_profile(profile)
+                        self._redirect(
+                            f"/?step=install&company={urllib.parse.quote(slug)}&created=1"
+                        )
+                except Exception as exc:
+                    msg = urllib.parse.quote(f"Manifest conversion failed: {exc}")
+                    self._redirect(f"/?error={msg}")
+                return
+
+            if parsed.path == "/callback/installed":
+                inst_raw = (qs.get("installation_id") or [""])[0]
+                slug = (qs.get("company") or [""])[0] or wizard_state.last_company
+                if not slug:
+                    companies = wizard_state.store.list_companies()
+                    if companies:
+                        slug = companies[-1].slug
+                if not slug:
+                    self._redirect("/?error=No+company+profile+found+for+installation")
+                    return
+                try:
+                    inst_id = int(inst_raw) if inst_raw.isdigit() else None
+                    wizard_state.sync_company_installation(slug, installation_id=inst_id)
+                    self._redirect(
+                        f"/?step=verify&company={urllib.parse.quote(slug)}&installed=1"
+                    )
+                except Exception as exc:
+                    msg = urllib.parse.quote(f"Installation sync failed: {exc}")
+                    self._redirect(
+                        f"/?step=install&company={urllib.parse.quote(slug)}&error={msg}"
+                    )
+                return
+
+            if parsed.path == "/callback/admin-installed":
+                inst_raw = (qs.get("installation_id") or [""])[0]
+                slug = (qs.get("company") or [""])[0] or wizard_state.last_company
+                if not slug:
+                    companies = wizard_state.store.list_companies()
+                    if companies:
+                        slug = companies[-1].slug
+                if not slug:
+                    self._redirect("/?error=No+company+profile+found+for+provisioner+installation")
+                    return
+                try:
+                    inst_id = int(inst_raw) if inst_raw.isdigit() else None
+                    wizard_state.sync_admin_installation(slug, installation_id=inst_id)
+                    self._redirect(
+                        f"/?step=onboard&company={urllib.parse.quote(slug)}&admin_installed=1"
+                    )
+                except Exception as exc:
+                    msg = urllib.parse.quote(f"Provisioner sync failed: {exc}")
+                    self._redirect(
+                        f"/?step=onboard&company={urllib.parse.quote(slug)}&error={msg}"
+                    )
+                return
+
+            self._send_json({"error": "Not found"}, status=404)
+
+        def do_POST(self) -> None:
+            if not self._check_csrf():
+                self._send_json({"error": "Invalid CSRF token"}, status=403)
+                return
+
+            parsed = urllib.parse.urlparse(self.path)
+            try:
+                body = self._read_json_body()
+            except Exception as exc:
+                self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/manifest/prepare":
+                try:
+                    slug = validate_slug(str(body.get("slug", "")))
+                    owner = str(body.get("owner", "")).strip()
+                    account_type = str(body.get("account_type", "personal")).strip().lower()
+                    role = str(body.get("role", "coder")).strip().lower()
+                    if role not in ("coder", "admin"):
+                        raise ValueError("role must be 'coder' or 'admin'.")
+                    if not owner:
+                        raise ValueError("GitHub owner / organization name is required.")
+                    if account_type not in ("personal", "organization"):
+                        raise ValueError("account_type must be 'personal' or 'organization'.")
+                    default_suffix = "df-admin" if role == "admin" else "df-coder"
+                    app_name = str(body.get("app_name", "")).strip() or f"{slug}-{default_suffix}"
+                    homepage = (
+                        str(body.get("homepage_url", "")).strip()
+                        or f"https://github.com/{owner}"
+                    )
+                    state = wizard_state.register_pending(
+                        slug, owner, account_type, role=role
+                    )
+                    if role == "admin":
+                        manifest = build_provisioner_app_manifest(
+                            app_name=app_name,
+                            homepage_url=homepage,
+                            redirect_url=f"{wizard_state.base_url}/callback/manifest",
+                            setup_url=f"{wizard_state.base_url}/callback/admin-installed",
+                            public=False,
+                        )
+                    else:
+                        manifest = build_app_manifest(
+                            app_name=app_name,
+                            homepage_url=homepage,
+                            redirect_url=f"{wizard_state.base_url}/callback/manifest",
+                            setup_url=f"{wizard_state.base_url}/callback/installed",
+                            public=False,
+                        )
+                    action_url = manifest_registration_url(owner, account_type, state)
+                    self._send_json(
+                        {
+                            "action_url": action_url,
+                            "manifest_json": json.dumps(manifest),
+                            "state": state,
+                            "role": role,
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/company/sync":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    inst_val = body.get("installation_id")
+                    inst_id = int(inst_val) if inst_val else None
+                    profile = wizard_state.sync_company_installation(slug, installation_id=inst_id)
+                    self._send_json(
+                        {
+                            "company": profile.to_dict(),
+                            "companies": wizard_state.serialize_companies(),
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/company/sync-admin":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    inst_val = body.get("installation_id")
+                    inst_id = int(inst_val) if inst_val else None
+                    profile = wizard_state.sync_admin_installation(slug, installation_id=inst_id)
+                    self._send_json(
+                        {
+                            "company": profile.to_dict(),
+                            "companies": wizard_state.serialize_companies(),
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/prove":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    repo = str(body.get("repo", "")).strip()
+                    holdout = str(body.get("holdout_repo", "")).strip() or None
+                    write_probes = bool(body.get("run_write_probes", True))
+                    if "/" not in repo:
+                        raise ValueError("repo must be in owner/name format.")
+                    profile = wizard_state.store.load_profile(slug)
+                    if not profile.app_id or not profile.installation_id:
+                        raise ValueError(
+                            f"Company {slug!r} must complete App creation and installation first."
+                        )
+                    report = run_security_proof(
+                        company=slug,
+                        app_id=profile.app_id,
+                        private_key_path=wizard_state.store.key_path(slug),
+                        installation_id=profile.installation_id,
+                        repo=repo,
+                        holdout_repo=holdout,
+                        run_write_probes=write_probes,
+                        api_base=wizard_state.api_base,
+                    )
+                    profile.last_proof_passed = bool(report.passed)
+                    profile.last_proof_at = report.ran_at
+                    wizard_state.store.save_profile(profile)
+                    self._send_json(report.to_dict())
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/audit":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    repo = str(body.get("repo", "")).strip()
+                    tier = str(body.get("tier", "1")).strip()
+                    if "/" not in repo:
+                        raise ValueError("repo must be in owner/name format.")
+                    profile = wizard_state.store.load_profile(slug)
+                    if not profile.app_id or not profile.installation_id:
+                        raise ValueError(f"Company {slug!r} is not installed yet.")
+                    minted = mint_installation_token(
+                        profile.app_id,
+                        wizard_state.store.key_path(slug),
+                        profile.installation_id,
+                        repositories=[repo],
+                        api_base=wizard_state.api_base,
+                    )
+                    report = audit_repository(
+                        repo=repo,
+                        token=minted.token,
+                        tier=tier,
+                        api_base=wizard_state.api_base,
+                    )
+                    profile.last_audit_passed = bool(report.total > 0 and report.score == report.total)
+                    profile.last_audit_at = report.audited_at
+                    wizard_state.store.save_profile(profile)
+                    self._send_json(report.to_dict())
+                except GitHubAPIError as exc:
+                    self._send_json({"error": str(exc)}, status=exc.status)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/provision":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    repo = str(body.get("repo", "")).strip()
+                    tier = str(body.get("tier", "3")).strip()
+                    owners_raw = str(body.get("codeowners", "")).strip()
+                    codeowners = [
+                        o.strip() for o in owners_raw.replace(",", " ").split() if o.strip()
+                    ]
+                    central = str(body.get("central_gate_repo", "")).strip() or None
+                    central_ref = str(body.get("central_gate_ref", "")).strip() or None
+                    holdout = str(body.get("holdout_repo", "")).strip() or None
+                    branch = str(body.get("branch", "")).strip() or None
+                    lock_only = bool(body.get("lock_only", False))
+                    overwrite = bool(body.get("overwrite_files", False))
+                    custom_checks_raw = body.get("required_checks")
+                    custom_checks = (
+                        [str(c).strip() for c in custom_checks_raw if str(c).strip()]
+                        if isinstance(custom_checks_raw, list) and custom_checks_raw
+                        else None
+                    )
+                    if "/" not in repo:
+                        raise ValueError("repo must be in owner/name format.")
+
+                    profile = wizard_state.store.load_profile(slug)
+                    admin_key = wizard_state.store.admin_key_path(slug)
+                    if not profile.admin_app_id or not admin_key.is_file():
+                        raise ValueError(
+                            f"Company {slug!r} has no Owner Provisioner App (<company>-df-admin) yet. "
+                            "Register it first in Step 4."
+                        )
+                    if not profile.admin_installation_id:
+                        profile = wizard_state.sync_admin_installation(slug)
+                    if not profile.admin_installation_id:
+                        raise ValueError(
+                            f"Owner Provisioner App ({profile.admin_app_slug}) is not installed yet."
+                        )
+
+                    token_repos = [repo]
+                    if holdout and "/" in holdout:
+                        token_repos.append(holdout)
+                    minted = mint_installation_token(
+                        profile.admin_app_id,
+                        admin_key,
+                        profile.admin_installation_id,
+                        repositories=token_repos,
+                        api_base=wizard_state.api_base,
+                    )
+                    report = provision_repository(
+                        repo=repo,
+                        token=minted.token,
+                        tier=tier,
+                        codeowners=codeowners or None,
+                        central_gate_repo=central,
+                        central_gate_ref=central_ref,
+                        branch=branch,
+                        holdout_repo=holdout,
+                        required_checks=custom_checks,
+                        scaffold_mode="skip" if lock_only else "pr",
+                        overwrite_files=overwrite,
+                        api_base=wizard_state.api_base,
+                    )
+                    if central:
+                        profile.central_gate_repo = central
+                    if report.central_gate_ref:
+                        profile.central_gate_ref = report.central_gate_ref
+                    if codeowners:
+                        profile.default_codeowners = codeowners
+                    if report.passed:
+                        profile.last_audit_passed = True
+                        profile.last_audit_at = report.provisioned_at
+                    wizard_state.store.save_profile(profile)
+                    self._send_json(report.to_dict())
+                except GitHubAPIError as exc:
+                    self._send_json({"error": str(exc)}, status=exc.status)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/onboard/generate":
+                try:
+                    repo = str(body.get("repo", "")).strip()
+                    tier = str(body.get("tier", "1")).strip()
+                    owners_raw = str(body.get("codeowners", "")).strip()
+                    codeowners = [o.strip() for o in owners_raw.replace(",", " ").split() if o.strip()]
+                    central = str(body.get("central_gate_repo", "")).strip() or None
+                    holdout = str(body.get("holdout_repo", "")).strip() or None
+                    target_dir = str(body.get("target_dir", "")).strip() or None
+                    if "/" not in repo:
+                        raise ValueError("repo must be in owner/name format.")
+                    files = build_scaffold_files(
+                        repo=repo,
+                        tier=tier,
+                        codeowners=codeowners,
+                        central_gate_repo=central,
+                        holdout_repo=holdout,
+                    )
+                    written: list[str] = []
+                    if target_dir:
+                        dest = Path(target_dir).expanduser().resolve()
+                        written = [str(p) for p in write_scaffold_to_directory(files, dest)]
+                    self._send_json({"files": files, "written": written})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            self._send_json({"error": "Not found"}, status=404)
+
+    return WizardHandler
+
+
+def create_server(
+    store: ConfigStore, *, port: int = 4199, api_base: str = GITHUB_API_BASE
+) -> tuple[ThreadingHTTPServer, WizardState]:
+    state = WizardState(store, port=port, api_base=api_base)
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(state))
+    # Update actual port if caller passed port=0 (ephemeral test port).
+    state.port = server.server_address[1]
+    return server, state
