@@ -32,7 +32,7 @@ from .github_app import (
 )
 from .onboard import TIERS, audit_repository, build_scaffold_files, write_scaffold_to_directory
 from .proof import run_security_proof
-from .provision import provision_repository
+from .provision import provision_repository, resolve_central_gate_sha
 
 TEMPLATE_PATH = Path(__file__).parent / "templates" / "wizard.html"
 
@@ -617,15 +617,23 @@ def make_handler(wizard_state: WizardState):
                     owners_raw = str(body.get("codeowners", "")).strip()
                     codeowners = [o.strip() for o in owners_raw.replace(",", " ").split() if o.strip()]
                     central = str(body.get("central_gate_repo", "")).strip() or None
+                    central_ref = str(body.get("central_gate_ref", "")).strip() or None
                     holdout = str(body.get("holdout_repo", "")).strip() or None
                     target_dir = str(body.get("target_dir", "")).strip() or None
                     if "/" not in repo:
                         raise ValueError("repo must be in owner/name format.")
+                    if central:
+                        central_ref = resolve_central_gate_sha(
+                            central,
+                            requested_ref=central_ref,
+                            api_base=wizard_state.api_base,
+                        )
                     files = build_scaffold_files(
                         repo=repo,
                         tier=tier,
                         codeowners=codeowners,
                         central_gate_repo=central,
+                        central_gate_ref=central_ref,
                         holdout_repo=holdout,
                     )
                     written: list[str] = []

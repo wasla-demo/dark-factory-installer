@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from .github_app import GITHUB_API_BASE, GitHubAPIError, github_request
+
+SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 
 TIERS: dict[str, dict[str, Any]] = {
     "1": {
@@ -257,7 +260,13 @@ Your GitHub App intentionally does **not** have `workflows: write` permission �
 
     if central_gate_repo:
         # Thin ~20-line caller pointing to a central platform-gates reusable workflow repo.
-        gate_ref = (central_gate_ref or "main").strip() or "main"
+        # Floating refs like "main" are forbidden — always require an immutable 40-char commit SHA.
+        gate_ref = (central_gate_ref or "").strip()
+        if not SHA40_RE.match(gate_ref):
+            raise ValueError(
+                "central_gate_ref must be a full 40-character commit SHA when central_gate_repo "
+                f"is set (got {central_gate_ref!r}; floating refs like 'main' are forbidden)."
+            )
         policy_line = (
             ""
             if tier == "3"
@@ -386,6 +395,7 @@ gh api -X PUT "/repos/$REPO/vulnerability-alerts" >/dev/null || true
 gh api -X PUT "/repos/$REPO/automated-security-fixes" >/dev/null || true
 gh api -X PUT "/repos/$REPO/actions/permissions" --input - <<< '{{"enabled":true,"allowed_actions":"all","sha_pinning_required":true}}' >/dev/null || true
 gh api -X PUT "/repos/$REPO/actions/permissions/workflow" --input - <<< '{{"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}}' >/dev/null || true
+gh api -X PUT "/repos/$REPO/actions/permissions/fork-pr-contributor-approval" --input - <<< '{{"approval_policy":"all_external_contributors"}}' >/dev/null || true
 
 echo "→ Applying branch protection on $REPO ($BRANCH)..."
 BODY=$(python3 - "$CONTEXTS_JSON" <<'PY'
@@ -394,7 +404,7 @@ print(json.dumps({{
     "required_status_checks": {{"strict": True, "contexts": json.loads(sys.argv[1])}},
     "enforce_admins": True,
     "required_pull_request_reviews": {{
-        "required_approving_review_count": 0,
+        "required_approving_review_count": 1,
         "dismiss_stale_reviews": True,
         "require_code_owner_reviews": True,
         "require_last_push_approval": False,
@@ -415,11 +425,13 @@ import json, sys
 expected = sorted(json.loads(sys.argv[1]))
 actual = json.loads(sys.argv[2])
 got = sorted(actual.get("required_status_checks", {{}}).get("contexts", []))
+pr_reviews = actual.get("required_pull_request_reviews", {{}})
 assert actual.get("enforce_admins", {{}}).get("enabled") is True, "enforce_admins not enabled"
-assert actual.get("required_pull_request_reviews", {{}}).get("require_code_owner_reviews") is True, "CODEOWNERS review not required"
+assert pr_reviews.get("require_code_owner_reviews") is True, "CODEOWNERS review not required"
+assert int(pr_reviews.get("required_approving_review_count") or 0) >= 1, "required_approving_review_count must be >= 1 (CODEOWNERS is inert at 0)"
 assert actual.get("required_status_checks", {{}}).get("strict") is True, "strict status checks not enabled"
 assert got == expected, f"required checks mismatch: expected {{expected}}, got {{got}}"
-print(f"  ✓ Verified {{len(got)}}/{{len(expected)}} required checks + enforce_admins + CODEOWNERS")
+print(f"  ✓ Verified {{len(got)}}/{{len(expected)}} required checks + enforce_admins + CODEOWNERS + approvals>=1")
 PY
 {holdout_block}
 echo "✓ Dark Factory lockdown verified on $REPO."
@@ -612,6 +624,62 @@ def audit_repository(
                         f"{branch} protected with {len(req_checks)} check(s) covering all {len(expected_checks)} {tier_cfg['id']} requirements.",
                     )
                 )
+
+            # 4b. When token can read full protection details, verify CODEOWNERS is actually enforced
+            # (GitHub ignores require_code_owner_reviews when required_approving_review_count == 0).
+            try:
+                _, full_prot = github_request(
+                    "GET", f"/repos/{repo}/branches/{branch}/protection", token=token, api_base=api_base
+                )
+                if isinstance(full_prot, dict):
+                    pr_rev = full_prot.get("required_pull_request_reviews") or {}
+                    co_req = pr_rev.get("require_code_owner_reviews") is True
+                    app_cnt = int(pr_rev.get("required_approving_review_count") or 0)
+                    if co_req and app_cnt >= 1:
+                        items.append(
+                            AuditItem(
+                                "codeowner-enforcement",
+                                "CODEOWNERS review enforced (approvals >= 1)",
+                                "pass",
+                                f"require_code_owner_reviews=true and required_approving_review_count={app_cnt}.",
+                            )
+                        )
+                    else:
+                        items.append(
+                            AuditItem(
+                                "codeowner-enforcement",
+                                "CODEOWNERS review enforced (approvals >= 1)",
+                                "fail",
+                                (
+                                    f"require_code_owner_reviews={co_req}, required_approving_review_count={app_cnt} "
+                                    "(GitHub ignores CODEOWNERS when required approvals is 0)."
+                                ),
+                            )
+                        )
+            except GitHubAPIError:
+                pass
+
+            # 4c. On public repos, verify fork PR workflows require approval for all external contributors.
+            if repo_data.get("private") is not True:
+                try:
+                    _, fork_pol = github_request(
+                        "GET",
+                        f"/repos/{repo}/actions/permissions/fork-pr-contributor-approval",
+                        token=token,
+                        api_base=api_base,
+                    )
+                    if isinstance(fork_pol, dict) and fork_pol.get("approval_policy"):
+                        pol = str(fork_pol["approval_policy"])
+                        items.append(
+                            AuditItem(
+                                "fork-pr-approval",
+                                "Fork PR workflow approval policy",
+                                "pass" if pol == "all_external_contributors" else "fail",
+                                f"approval_policy={pol} (expected all_external_contributors on public repos).",
+                            )
+                        )
+                except GitHubAPIError:
+                    pass
     except GitHubAPIError as exc:
         items.append(
             AuditItem(

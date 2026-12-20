@@ -18,7 +18,7 @@ from .github_app import (
 )
 from .onboard import TIERS, audit_repository, build_scaffold_files, write_scaffold_to_directory
 from .proof import run_security_proof
-from .provision import provision_repository
+from .provision import provision_repository, resolve_central_gate_sha
 from .wizard import create_server
 
 
@@ -224,10 +224,22 @@ def _cmd_prove(args: argparse.Namespace, store: ConfigStore) -> int:
 
 
 def _cmd_audit(args: argparse.Namespace, store: ConfigStore) -> int:
-    profile, key_path = _resolve_company(store, args.company)
-    minted = mint_installation_token(
-        profile.app_id, key_path, profile.installation_id
-    )
+    if getattr(args, "admin", False):
+        profile, key_path = _resolve_company_admin(
+            store,
+            args.company,
+            explicit_key_path=Path(args.admin_key_file).expanduser()
+            if getattr(args, "admin_key_file", None)
+            else None,
+        )
+        minted = mint_installation_token(
+            profile.admin_app_id, key_path, profile.admin_installation_id
+        )
+    else:
+        profile, key_path = _resolve_company(store, args.company)
+        minted = mint_installation_token(
+            profile.app_id, key_path, profile.installation_id
+        )
     targets = [args.repo] if args.repo else [
         r["full_name"]
         for r in list_installation_repositories(minted.token)
@@ -257,12 +269,18 @@ def _cmd_audit(args: argparse.Namespace, store: ConfigStore) -> int:
 
 
 def _cmd_onboard(args: argparse.Namespace, store: ConfigStore) -> int:
+    resolved_ref = args.central_gate_ref
+    if args.central_gate_repo:
+        resolved_ref = resolve_central_gate_sha(
+            args.central_gate_repo,
+            requested_ref=args.central_gate_ref,
+        )
     files = build_scaffold_files(
         repo=args.repo,
         tier=args.tier,
         codeowners=args.codeowner or [],
         central_gate_repo=args.central_gate_repo,
-        central_gate_ref=args.central_gate_ref,
+        central_gate_ref=resolved_ref,
         holdout_repo=args.holdout,
     )
     if args.output:
@@ -443,6 +461,7 @@ def _cmd_provision(args: argparse.Namespace, store: ConfigStore) -> int:
             branch=args.branch,
             holdout_repo=args.holdout,
             required_checks=args.check or None,
+            required_approvals=args.required_approvals,
             scaffold_mode="skip" if args.lock_only else "pr",
             overwrite_files=args.overwrite,
         )
@@ -513,6 +532,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--repo", help="Optional single repo (owner/repo); defaults to all installed.")
     p_audit.add_argument("--tier", choices=sorted(TIERS), default="1")
     p_audit.add_argument("--branch", default="main")
+    p_audit.add_argument(
+        "--admin",
+        action="store_true",
+        help="Use sealed Owner Provisioner App token to inspect full branch protection & fork-PR policy.",
+    )
+    p_audit.add_argument("--admin-key-file", help="Optional explicit admin PEM path when using --admin.")
     p_audit.add_argument("--json", action="store_true")
     p_audit.set_defaults(func=_cmd_audit)
 
@@ -543,6 +568,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--check",
         action="append",
         help="Optional custom required check name override (repeatable).",
+    )
+    p_prov.add_argument(
+        "--required-approvals",
+        type=int,
+        default=1,
+        help="Required approving PR reviews (default: 1; GitHub ignores CODEOWNERS at 0).",
     )
     p_prov.add_argument(
         "--lock-only",

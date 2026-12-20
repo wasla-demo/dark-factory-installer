@@ -355,6 +355,27 @@ class TestOnboardScaffold(unittest.TestCase):
         self.assertIn("verdict", parsed_policy)
         self.assertIn("actionlint", parsed_policy)
 
+    def test_build_scaffold_rejects_floating_central_gate_ref(self) -> None:
+        for bad_ref in (None, "", "main", "v1", "deadbeef"):
+            with self.assertRaises(ValueError, msg=f"Should reject floating ref {bad_ref!r}"):
+                build_scaffold_files(
+                    repo="wasla-demo/api",
+                    tier="2",
+                    codeowners=["@wasla-demo"],
+                    central_gate_repo="wasla-demo/platform-gates",
+                    central_gate_ref=bad_ref,
+                )
+
+    def test_lockdown_script_enforces_at_least_one_approval(self) -> None:
+        files = build_scaffold_files(
+            repo="wasla-demo/api",
+            tier="2",
+            codeowners=["@wasla-demo", "@qbizns"],
+        )
+        script = files["scripts/lockdown-repo.sh"]
+        self.assertIn('"required_approving_review_count": 1', script)
+        self.assertNotIn('"required_approving_review_count": 0', script)
+
 
 class TestWizardEndToEnd(unittest.TestCase):
     """Full end-to-end HTTP test of wizard + mock GitHub API."""
@@ -598,6 +619,7 @@ class TestWizardEndToEnd(unittest.TestCase):
             gates_sha = "dbd229402c337bca8dedf228c9074749bf9325e8"
             recorded_puts: list[str] = []
             applied_protection: dict = {}
+            fork_pr_policy: dict = {"approval_policy": "first_time_contributors"}
             committed_contents: dict[str, str] = {}
 
             class MockProvisionGitHub(BaseHTTPRequestHandler):
@@ -700,6 +722,9 @@ class TestWizardEndToEnd(unittest.TestCase):
                             },
                         )
                         return
+                    if self.path == "/repos/wasla-demo/new-site/actions/permissions/fork-pr-contributor-approval":
+                        self._reply(200, fork_pr_policy)
+                        return
                     if self.path == "/repos/wasla-demo/new-site/branches/main":
                         self._reply(
                             200,
@@ -734,6 +759,11 @@ class TestWizardEndToEnd(unittest.TestCase):
                         applied_protection.clear()
                         applied_protection.update(body)
                         self._reply(200, applied_protection)
+                        return
+                    if self.path == "/repos/wasla-demo/new-site/actions/permissions/fork-pr-contributor-approval":
+                        fork_pr_policy.clear()
+                        fork_pr_policy.update(body)
+                        self._reply(204)
                         return
                     if self.path in (
                         "/repos/wasla-demo/new-site/vulnerability-alerts",
@@ -829,6 +859,16 @@ class TestWizardEndToEnd(unittest.TestCase):
                 self.assertEqual(
                     len(applied_protection["required_status_checks"]["contexts"]), 5
                 )
+                self.assertEqual(
+                    applied_protection["required_pull_request_reviews"]["required_approving_review_count"],
+                    1,
+                    "CODEOWNERS is inert unless required_approving_review_count >= 1",
+                )
+                self.assertIn(
+                    "/repos/wasla-demo/new-site/actions/permissions/fork-pr-contributor-approval",
+                    recorded_puts,
+                    "Provisioner must lock fork PR contributor approval to all_external_contributors",
+                )
 
                 # 5. Verify fixed Tier 3 audit passes 100% against central platform-gates checks
                 audit_rep = audit_repository(
@@ -838,6 +878,19 @@ class TestWizardEndToEnd(unittest.TestCase):
                     api_base=f"http://127.0.0.1:{gh_port}",
                 )
                 self.assertEqual(audit_rep.score, audit_rep.total, audit_rep.to_dict())
+                # Also verify audit FAILS when approvals=0 (inert CODEOWNERS)
+                applied_protection["required_pull_request_reviews"]["required_approving_review_count"] = 0
+                bad_audit = audit_repository(
+                    repo="wasla-demo/new-site",
+                    token="ghs_adminmocktoken987654",
+                    tier="3",
+                    api_base=f"http://127.0.0.1:{gh_port}",
+                )
+                self.assertLess(bad_audit.score, bad_audit.total, bad_audit.to_dict())
+                self.assertTrue(
+                    any(i.id == "codeowner-enforcement" and i.status == "fail" for i in bad_audit.items),
+                    bad_audit.to_dict(),
+                )
             finally:
                 wiz_srv.shutdown()
                 wiz_srv.server_close()
