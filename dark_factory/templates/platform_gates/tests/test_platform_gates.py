@@ -159,7 +159,7 @@ class TestCentralEngine(unittest.TestCase):
                 {
                     "DetectorName": "GitHub",
                     "Verified": True,
-                    "Raw": "ghp_fakeverifiedsecret000000000000000000",
+                    "Raw": "ghp_" + "fake0" * 8,
                     "SourceMetadata": {"Data": {"Git": {"file": "app/config.py", "line": 4}}},
                 }
             )
