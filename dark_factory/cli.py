@@ -11,13 +11,14 @@ import tempfile
 import webbrowser
 from pathlib import Path
 
-from .config import ConfigStore, validate_slug
+from .config import ConfigStore, OrgBlueprint, export_blueprint, validate_slug
 from .github_app import (
     list_installation_repositories,
     list_installations,
     mint_installation_token,
 )
 from .onboard import TIERS, audit_repository, build_scaffold_files, write_scaffold_to_directory
+from .org_bootstrap import bootstrap_organization, verify_coder_scope
 from .proof import run_security_proof
 from .provision import provision_repository, resolve_central_gate_sha
 from .wizard import create_server
@@ -491,6 +492,163 @@ def _cmd_provision(args: argparse.Namespace, store: ConfigStore) -> int:
     return 0 if report.passed else 1
 
 
+def _cmd_bootstrap_org(args: argparse.Namespace, store: ConfigStore) -> int:
+    """Bootstrap central platform-gates + starter repos + private holdout repos from a blueprint."""
+    profile, admin_key_path = _resolve_company_admin(
+        store,
+        args.company,
+        explicit_key_path=Path(args.admin_key_file).expanduser() if args.admin_key_file else None,
+    )
+    if args.blueprint:
+        bp_data = json.loads(Path(args.blueprint).expanduser().read_text(encoding="utf-8"))
+        bp = OrgBlueprint.from_dict(bp_data)
+    elif profile.blueprint:
+        bp = OrgBlueprint.from_dict(profile.blueprint)
+    else:
+        raise SystemExit(
+            f"Company {args.company!r} has no saved blueprint. Save one in the Wizard or pass --blueprint <file.json>."
+        )
+    warnings = bp.validate()
+    minted = mint_installation_token(
+        profile.admin_app_id,  # type: ignore[arg-type]
+        admin_key_path,
+        profile.admin_installation_id,  # type: ignore[arg-type]
+    )
+    report = bootstrap_organization(blueprint=bp, token=minted.token)
+    profile.blueprint = bp.to_dict()
+    profile.github_plan = bp.github_plan
+    profile.required_approvals = bp.required_approvals
+    profile.central_gate_repo = report["central_gate_repo"]
+    profile.central_gate_ref = report["central_gate_ref"]
+    profile.default_codeowners = list(bp.codeowners)
+    st = dict(profile.bootstrap_state or {})
+    st["blueprint_saved"] = True
+    st["platform_gates_bootstrapped"] = bool(report["platform_gates"]["passed"])
+    st["starter_repos_bootstrapped"] = bool(all(r["passed"] for r in report["repos"]))
+    profile.bootstrap_state = st
+    store.save_profile(profile)
+
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Dark Factory Organization Bootstrap — {bp.org_name}")
+        for w in warnings:
+            print(f"  [!] warning: {w}")
+        for step in report["steps"]:
+            icon = {"pass": "✓", "fail": "✗", "warn": "!", "skip": "-"}.get(step["status"], "?")
+            print(f"  [{icon}] {step['title']}: {step['detail']}")
+        print(f"\nCentral Gate SHA: {report['central_gate_ref']}")
+        print("RESULT:", "PASS" if report["passed"] else "FAIL")
+    return 0 if report["passed"] else 1
+
+
+def _cmd_export_blueprint(args: argparse.Namespace, store: ConfigStore) -> int:
+    """Export a sanitized, reusable OrgBlueprint JSON with zero App IDs, keys, or tokens."""
+    profile = store.load_profile(args.company)
+    bp = export_blueprint(profile)
+    text = json.dumps(bp, indent=2) + "\n"
+    if args.output:
+        out = Path(args.output).expanduser()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+        print(f"Exported sanitized blueprint to {out}")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def _cmd_verify_fleet(args: argparse.Namespace, store: ConfigStore) -> int:
+    """Run live audits + coder scope check + security boundary proof across a company's blueprint."""
+    profile = store.load_profile(args.company)
+    bp = OrgBlueprint.from_dict(profile.blueprint) if profile.blueprint else None
+    results: dict[str, object] = {
+        "company": profile.slug,
+        "coder_scope": None,
+        "audits": [],
+        "proofs": [],
+    }
+    passed = True
+
+    if profile.app_id and profile.installation_id and store.has_private_key(profile.slug):
+        coder_mint = mint_installation_token(
+            profile.app_id, store.key_path(profile.slug), profile.installation_id
+        )
+        repos = list_installation_repositories(coder_mint.token)
+        profile.repositories = sorted(
+            r.get("full_name", "") for r in repos if isinstance(r, dict) and r.get("full_name")
+        )
+        profile.permissions = dict(coder_mint.permissions)
+        profile.coder_repository_selection = coder_mint.repository_selection
+        scope = verify_coder_scope(
+            profile=profile,
+            blueprint=bp,
+            repository_selection=coder_mint.repository_selection,
+        )
+        results["coder_scope"] = scope
+        if not scope["passed"]:
+            passed = False
+
+        proofs = []
+        target_repos = (
+            [(f"{bp.org_name}/{s.name}", f"{bp.org_name}/{s.name}-holdout" if s.create_holdout else None) for s in bp.starter_repos]
+            if bp and bp.starter_repos
+            else [(r, None) for r in profile.repositories[:1]]
+        )
+        for repo, holdout in target_repos:
+            pr = run_security_proof(
+                company=profile.slug,
+                app_id=profile.app_id,
+                private_key_path=store.key_path(profile.slug),
+                installation_id=profile.installation_id,
+                repo=repo,
+                holdout_repo=holdout,
+            )
+            proofs.append(pr.to_dict())
+            if not pr.passed:
+                passed = False
+        results["proofs"] = proofs
+
+    admin_key, loc = store.resolve_admin_key_path(profile.slug)
+    audits = []
+    if profile.admin_app_id and profile.admin_installation_id and admin_key is not None and loc != "sealed_unreadable":
+        admin_tok = mint_installation_token(
+            profile.admin_app_id, admin_key, profile.admin_installation_id
+        ).token
+        audit_targets = (
+            [(f"{bp.org_name}/{s.name}", s.tier) for s in bp.starter_repos]
+            if bp and bp.starter_repos
+            else [(r, "1") for r in profile.repositories]
+        )
+        for repo, tier in audit_targets:
+            rep = audit_repository(repo=repo, token=admin_tok, tier=tier)
+            audits.append(rep.to_dict())
+            if rep.total == 0 or rep.score < rep.total:
+                passed = False
+    results["audits"] = audits
+    results["passed"] = passed
+
+    st = dict(profile.bootstrap_state or {})
+    st["fleet_verified"] = passed
+    profile.bootstrap_state = st
+    store.save_profile(profile)
+
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        print(f"Dark Factory Fleet Verification — {profile.slug}")
+        scope = results.get("coder_scope")
+        if isinstance(scope, dict):
+            print(f"  [{'✓' if scope['passed'] else '✗'}] Coder scope: {len(scope['selected_repos'])} repo(s)")
+            for iss in scope["issues"]:
+                print(f"      - {iss}")
+        for rep in audits:
+            print(f"  [{'✓' if rep['score'] == rep['total'] else '!'}] Audit {rep['repo']}: {rep['score']}/{rep['total']}")
+        for pr in results.get("proofs") or []:
+            print(f"  [{'✓' if pr['passed'] else '✗'}] Proof {pr['repo']}: {'PASS' if pr['passed'] else 'FAIL'}")
+        print("\nRESULT:", "PASS" if passed else "FAIL")
+    return 0 if passed else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dark-factory",
@@ -611,6 +769,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_seal.add_argument("--source", help="Optional path to newly downloaded rotated PEM file.")
     p_seal.add_argument("--mark-sealed", action="store_true", help="Only mark profile sealed after manual install.")
     p_seal.set_defaults(func=_cmd_seal_admin_key)
+
+    p_boot = sub.add_parser(
+        "bootstrap-org",
+        help="Bootstrap central platform-gates + starter repos + private holdouts from a blueprint.",
+    )
+    p_boot.add_argument("--company", required=True)
+    p_boot.add_argument("--blueprint", help="Optional path to an OrgBlueprint JSON file.")
+    p_boot.add_argument("--admin-key-file", help="Optional explicit admin PEM path.")
+    p_boot.add_argument("--json", action="store_true")
+    p_boot.set_defaults(func=_cmd_bootstrap_org)
+
+    p_exp = sub.add_parser(
+        "export-blueprint",
+        help="Export a sanitized OrgBlueprint JSON (zero IDs, keys, or secrets).",
+    )
+    p_exp.add_argument("--company", required=True)
+    p_exp.add_argument("--output", help="Optional output JSON path (defaults to stdout).")
+    p_exp.set_defaults(func=_cmd_export_blueprint)
+
+    p_vf = sub.add_parser(
+        "verify-fleet",
+        help="Run coder scope check, repo audits, and security proofs across the company blueprint.",
+    )
+    p_vf.add_argument("--company", required=True)
+    p_vf.add_argument("--json", action="store_true")
+    p_vf.set_defaults(func=_cmd_verify_fleet)
 
     return parser
 

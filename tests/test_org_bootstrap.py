@@ -1,0 +1,380 @@
+"""Unit tests for OrgBlueprint, org bootstrap engine, coder scope guard, and gh secrets helper."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from dark_factory.config import (
+    CompanyProfile,
+    OrgBlueprint,
+    StarterRepoSpec,
+    compute_next_step,
+    export_blueprint,
+    validate_repo_name,
+)
+from dark_factory.org_bootstrap import (
+    bootstrap_organization,
+    render_holdout_starter_files,
+    render_platform_gates_files,
+    render_starter_app_files,
+    verify_coder_scope,
+)
+from dark_factory.secrets_helper import check_gh_auth, push_repo_secret, push_repo_variable
+
+
+class _MockOrgGitHub:
+    """In-memory mock for GitHub Org Repos, Git Data API, and Branch Protection."""
+
+    def __init__(self, *, free_private_403: bool = False) -> None:
+        self.free_private_403 = free_private_403
+        self.repos: dict[str, dict] = {}
+        self.branches: dict[tuple[str, str], str] = {}
+        self.commits: dict[str, dict] = {}
+        self.trees: dict[str, list[dict]] = {}
+        self.blobs: dict[str, str] = {}
+        self.protections: dict[str, dict] = {}
+        self.actions_perms: dict[str, dict] = {}
+        self.fork_policy: dict[str, dict] = {}
+        self.calls: list[tuple[str, str]] = []
+        self._seq = 0
+
+    def _next_sha(self) -> str:
+        self._seq += 1
+        return f"{self._seq:040x}"
+
+    def request(self, method: str, path: str, *, token=None, data=None, api_base="", timeout=20):
+        from dark_factory.github_app import GitHubAPIError
+
+        self.calls.append((method, path))
+        clean = path.split("?", 1)[0]
+
+        if method == "POST" and (clean.endswith("/repos") and (clean.startswith("/orgs/") or clean == "/user/repos")):
+            org = clean.split("/")[2] if clean.startswith("/orgs/") else "acme"
+            name = data["name"]
+            full = f"{org}/{name}"
+            if full in self.repos:
+                raise GitHubAPIError(422, "name already exists on this account", url=path)
+            repo_obj = {
+                "full_name": full,
+                "name": name,
+                "private": bool(data.get("private", False)),
+                "default_branch": "main",
+                "delete_branch_on_merge": bool(data.get("delete_branch_on_merge", True)),
+            }
+            self.repos[full] = repo_obj
+            tree_sha = self._next_sha()
+            init_sha = self._next_sha()
+            self.trees[tree_sha] = []
+            self.commits[init_sha] = {"sha": init_sha, "tree": {"sha": tree_sha}}
+            self.branches[(full, "main")] = init_sha
+            return 201, repo_obj
+
+        if method == "GET" and clean.startswith("/repos/"):
+            parts = clean.strip("/").split("/")
+            full = f"{parts[1]}/{parts[2]}"
+            rest = "/".join(parts[3:])
+            if full not in self.repos:
+                raise GitHubAPIError(404, "Not Found", url=path)
+            if rest == "":
+                return 200, self.repos[full]
+            if rest.startswith("git/ref/heads/"):
+                br = rest.split("git/ref/heads/", 1)[1]
+                return 200, {"object": {"sha": self.branches[(full, br)]}}
+            if rest.startswith("git/commits/"):
+                sha = rest.split("git/commits/", 1)[1]
+                return 200, self.commits[sha]
+            if rest.startswith("git/trees/"):
+                tsha = rest.split("git/trees/", 1)[1]
+                return 200, {"tree": self.trees.get(tsha, [])}
+            if rest.startswith("branches/") and rest.endswith("/protection"):
+                if full not in self.protections:
+                    raise GitHubAPIError(404, "Branch not protected", url=path)
+                return 200, self.protections[full]
+            if rest == "actions/permissions/fork-pr-contributor-approval":
+                return 200, self.fork_policy.get(full, {"approval_policy": "all_external_contributors"})
+
+        if method == "PATCH" and clean.startswith("/repos/"):
+            parts = clean.strip("/").split("/")
+            full = f"{parts[1]}/{parts[2]}"
+            rest = "/".join(parts[3:])
+            if rest == "":
+                if "delete_branch_on_merge" in (data or {}):
+                    self.repos[full]["delete_branch_on_merge"] = bool(data["delete_branch_on_merge"])
+                return 200, self.repos[full]
+            if rest.startswith("git/refs/heads/"):
+                br = rest.split("git/refs/heads/", 1)[1]
+                self.branches[(full, br)] = data["sha"]
+                return 200, {"object": {"sha": data["sha"]}}
+
+        if method == "POST" and clean.startswith("/repos/"):
+            parts = clean.strip("/").split("/")
+            full = f"{parts[1]}/{parts[2]}"
+            rest = "/".join(parts[3:])
+            if rest == "git/blobs":
+                bsha = self._next_sha()
+                self.blobs[bsha] = data["content"]
+                return 201, {"sha": bsha}
+            if rest == "git/trees":
+                tsha = self._next_sha()
+                base_items = list(self.trees.get(data.get("base_tree", ""), []))
+                by_path = {i["path"]: i for i in base_items}
+                for item in data["tree"]:
+                    by_path[item["path"]] = item
+                self.trees[tsha] = list(by_path.values())
+                return 201, {"sha": tsha}
+            if rest == "git/commits":
+                csha = self._next_sha()
+                self.commits[csha] = {"sha": csha, "tree": {"sha": data["tree"]}}
+                return 201, {"sha": csha}
+
+        if method == "PUT" and clean.startswith("/repos/"):
+            parts = clean.strip("/").split("/")
+            full = f"{parts[1]}/{parts[2]}"
+            rest = "/".join(parts[3:])
+            if rest.startswith("branches/") and rest.endswith("/protection"):
+                if self.free_private_403 and self.repos[full]["private"]:
+                    raise GitHubAPIError(403, "Upgrade to GitHub Pro or make this repository public", url=path)
+                self.protections[full] = {
+                    "enforce_admins": {"enabled": bool(data.get("enforce_admins"))},
+                    "required_pull_request_reviews": data.get("required_pull_request_reviews"),
+                    "required_status_checks": data.get("required_status_checks"),
+                }
+                return 200, self.protections[full]
+            if rest == "actions/permissions":
+                self.actions_perms[full] = dict(data or {})
+                return 204, None
+            if rest == "actions/permissions/fork-pr-contributor-approval":
+                self.fork_policy[full] = dict(data or {})
+                return 204, None
+            return 204, None
+
+        return 200, {}
+
+
+class TestBlueprintModel(unittest.TestCase):
+    def test_validate_repo_name_rejects_traversal_and_slashes(self) -> None:
+        self.assertEqual(validate_repo_name("my-service_1.0"), "my-service_1.0")
+        for bad in ("a/b", "../evil", "", "has space"):
+            with self.assertRaises(ValueError):
+                validate_repo_name(bad)
+
+    def test_blueprint_warns_free_private_and_single_codeowner(self) -> None:
+        bp = OrgBlueprint(
+            org_name="acme-corp",
+            github_plan="free",
+            codeowners=["founder"],
+            required_approvals=1,
+            central_gate_visibility="private",
+            starter_repos=[
+                StarterRepoSpec(name="api", tier="1", visibility="private", create_holdout=True, template="python-fastapi-tier1")
+            ],
+        )
+        warnings = bp.validate()
+        self.assertEqual(bp.codeowners, ["@founder"])
+        self.assertTrue(any("Only 1 CODEOWNER" in w for w in warnings))
+        self.assertTrue(any("platform-gates" in w for w in warnings))
+        self.assertTrue(any("api" in w for w in warnings))
+        self.assertTrue(bp.needs_secrets_step())
+
+    def test_export_blueprint_strips_ids_and_keys(self) -> None:
+        prof = CompanyProfile(
+            slug="acme",
+            owner="acme-corp",
+            app_id=111,
+            installation_id=222,
+            admin_app_id=333,
+            admin_installation_id=444,
+            blueprint=OrgBlueprint(org_name="acme-corp", codeowners=["@a", "@b"]).to_dict(),
+        )
+        exported = export_blueprint(prof)
+        serialized = json.dumps(exported)
+        self.assertNotIn("app_id", serialized)
+        self.assertNotIn("installation_id", serialized)
+        self.assertNotIn("333", serialized)
+        self.assertEqual(exported["org_name"], "acme-corp")
+
+    def test_compute_next_step_progresses_cleanly_and_skips_secrets(self) -> None:
+        self.assertEqual(compute_next_step(None), "blueprint")
+        prof = CompanyProfile(slug="acme", owner="acme-corp")
+        self.assertEqual(compute_next_step(prof), "blueprint")
+        prof.blueprint = OrgBlueprint(
+            org_name="acme-corp",
+            starter_repos=[StarterRepoSpec(name="site", tier="3", create_holdout=False)],
+        ).to_dict()
+        prof.bootstrap_state = {"blueprint_saved": True}
+        self.assertEqual(compute_next_step(prof), "admin")
+        prof.admin_app_id = 10
+        prof.admin_installation_id = 20
+        self.assertEqual(compute_next_step(prof), "bootstrap")
+        prof.bootstrap_state["platform_gates_bootstrapped"] = True
+        self.assertEqual(compute_next_step(prof), "coder")
+        prof.app_id = 30
+        prof.installation_id = 40
+        prof.bootstrap_state["coder_scope_verified"] = True
+        # No holdout & no coolify_url -> skips secrets straight to verify
+        self.assertEqual(compute_next_step(prof), "verify")
+
+
+class TestTemplateRendering(unittest.TestCase):
+    def test_platform_gates_render_has_zero_hardcoded_legacy_values(self) -> None:
+        files = render_platform_gates_files(
+            org="acme-corp",
+            repo_name="acme-gates",
+            codeowners=["@alice", "@bob"],
+        )
+        self.assertIn("CODEOWNERS", files)
+        self.assertIn("engine/pins.json", files)
+        self.assertIn("examples/caller-tier-1.yml", files)
+        self.assertIn("@alice @bob", files["CODEOWNERS"])
+        for rel, content in files.items():
+            self.assertNotIn("wasla-demo", content, f"{rel} leaked wasla-demo")
+            self.assertNotIn("qbizns", content, f"{rel} leaked qbizns")
+            if rel.startswith("examples/"):
+                self.assertNotIn("@main", content, f"{rel} used floating @main")
+                self.assertNotIn("secrets: inherit", content, f"{rel} used secrets: inherit")
+                self.assertIn("acme-corp/acme-gates", content)
+
+    def test_starter_and_holdout_templates(self) -> None:
+        sha = "a" * 40
+        spec = StarterRepoSpec(
+            name="billing",
+            tier="1",
+            visibility="public",
+            create_holdout=True,
+            template="python-fastapi-tier1",
+        )
+        files = render_starter_app_files(
+            org="acme-corp",
+            spec=spec,
+            codeowners=["@alice", "@bob"],
+            central_gate_repo="acme-corp/platform-gates",
+            central_gate_ref=sha,
+        )
+        self.assertIn("app/main.py", files)
+        self.assertIn("Dockerfile", files)
+        self.assertIn("USER app", files["Dockerfile"])
+        self.assertIn(".github/workflows/dark-factory-security.yml", files)
+        self.assertNotIn("secrets: inherit", files[".github/workflows/dark-factory-security.yml"])
+        self.assertIn(sha, files[".github/workflows/dark-factory-security.yml"])
+
+        holdout = render_holdout_starter_files(org="acme-corp", app_name="billing", codeowners=["@alice"])
+        self.assertIn("tests/test_smoke_holdout.py", holdout)
+        self.assertNotIn("wasla-demo", holdout["README.md"])
+
+
+class TestOrgBootstrapAndScope(unittest.TestCase):
+    def test_bootstrap_idempotent_and_free_private_graceful_warn(self) -> None:
+        mock_gh = _MockOrgGitHub(free_private_403=True)
+        bp = OrgBlueprint(
+            org_name="acme-corp",
+            github_plan="free",
+            codeowners=["@alice", "@bob"],
+            required_approvals=1,
+            central_gate_repo_name="platform-gates",
+            central_gate_visibility="public",
+            starter_repos=[
+                StarterRepoSpec(name="api", tier="1", visibility="private", create_holdout=True, template="python-fastapi-tier1"),
+                StarterRepoSpec(name="docs", tier="3", visibility="public", create_holdout=False, template="static-site-tier3"),
+            ],
+        )
+        with mock.patch("dark_factory.org_bootstrap.github_request", side_effect=mock_gh.request), \
+             mock.patch("dark_factory.provision.github_request", side_effect=mock_gh.request):
+            first = bootstrap_organization(blueprint=bp, token="tok")
+            self.assertTrue(first["passed"], first)
+            self.assertEqual(len(first["central_gate_ref"]), 40)
+            self.assertIn("acme-corp/platform-gates", mock_gh.repos)
+            self.assertIn("acme-corp/api", mock_gh.repos)
+            self.assertIn("acme-corp/api-holdout", mock_gh.repos)
+            self.assertTrue(mock_gh.repos["acme-corp/api-holdout"]["private"])
+            self.assertEqual(mock_gh.actions_perms["acme-corp/api-holdout"], {"enabled": False})
+            # Private repo on Free plan degrades branch protection to warn (not fail)
+            api_steps = {s["id"]: s for s in first["repos"][0]["provision"]["steps"]}
+            self.assertEqual(api_steps["branch-protection"]["status"], "warn")
+            # Public repo gets full branch protection + approvals=1 + all_external_contributors
+            self.assertEqual(
+                mock_gh.protections["acme-corp/docs"]["required_pull_request_reviews"]["required_approving_review_count"],
+                1,
+            )
+            self.assertEqual(
+                mock_gh.fork_policy["acme-corp/docs"]["approval_policy"],
+                "all_external_contributors",
+            )
+
+            # Re-run must be idempotent (422 -> reuse existing repo, no duplicate commits)
+            second = bootstrap_organization(blueprint=bp, token="tok")
+            self.assertTrue(second["passed"])
+            self.assertFalse(second["platform_gates"]["created"])
+            self.assertFalse(second["platform_gates"]["committed"])
+
+    def test_verify_coder_scope_blocks_all_and_holdout_and_gates(self) -> None:
+        bp = OrgBlueprint(
+            org_name="acme-corp",
+            starter_repos=[StarterRepoSpec(name="api", tier="1", create_holdout=True)],
+        )
+        prof = CompanyProfile(
+            slug="acme",
+            owner="acme-corp",
+            repositories=["acme-corp/api", "acme-corp/api-holdout", "acme-corp/platform-gates"],
+            permissions={"contents": "write", "pull_requests": "write", "workflows": "write"},
+        )
+        bad = verify_coder_scope(profile=prof, blueprint=bp, repository_selection="all")
+        self.assertFalse(bad["passed"])
+        self.assertGreaterEqual(len(bad["issues"]), 4)
+
+        prof.repositories = ["acme-corp/api"]
+        prof.permissions = {"contents": "write", "pull_requests": "write", "checks": "read"}
+        good = verify_coder_scope(profile=prof, blueprint=bp, repository_selection="selected")
+        self.assertTrue(good["passed"], good)
+        self.assertEqual(good["issues"], [])
+
+
+class TestSecretsHelper(unittest.TestCase):
+    def test_push_repo_secret_pipes_via_stdin_never_argv(self) -> None:
+        captured = {}
+
+        def fake_run(cmd, input=None, **kwargs):
+            captured["cmd"] = cmd
+            captured["input"] = input
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch("dark_factory.secrets_helper.shutil.which", return_value="/usr/bin/gh"), \
+             mock.patch("dark_factory.secrets_helper.subprocess.run", side_effect=fake_run):
+            ok, msg = push_repo_secret(
+                repo="acme-corp/api",
+                name="HOLDOUT_TOKEN",
+                value="super-secret-value-123",
+                env_name="production",
+            )
+        self.assertTrue(ok)
+        self.assertNotIn("super-secret-value-123", " ".join(captured["cmd"]))
+        self.assertNotIn("super-secret-value-123", msg)
+        self.assertEqual(captured["input"], "super-secret-value-123")
+        self.assertIn("--env", captured["cmd"])
+
+    def test_push_repo_secret_rejects_invalid_names(self) -> None:
+        with self.assertRaises(ValueError):
+            push_repo_secret(repo="badrepo", name="HOLDOUT_TOKEN", value="abc")
+        with self.assertRaises(ValueError):
+            push_repo_secret(repo="acme/api", name="lowercase-bad", value="abc")
+
+    def test_push_repo_variable_and_auth_check(self) -> None:
+        with mock.patch("dark_factory.secrets_helper.shutil.which", return_value=None):
+            status = check_gh_auth()
+            self.assertFalse(status["installed"])
+
+        with mock.patch("dark_factory.secrets_helper.shutil.which", return_value="/usr/bin/gh"), \
+             mock.patch(
+                 "dark_factory.secrets_helper.subprocess.run",
+                 return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+             ):
+            ok, msg = push_repo_variable(repo="acme/api", name="COOLIFY_URL", value="https://coolify.example.com")
+            self.assertTrue(ok)
+            self.assertIn("COOLIFY_URL", msg)
+
+
+if __name__ == "__main__":
+    unittest.main()

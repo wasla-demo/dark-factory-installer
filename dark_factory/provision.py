@@ -143,6 +143,7 @@ def provision_repository(
     holdout_repo: str | None = None,
     required_checks: list[str] | None = None,
     required_approvals: int = 1,
+    github_plan: str = "team",  # "free" | "team"
     scaffold_mode: str = "pr",  # "pr" | "skip"
     overwrite_files: bool = False,
     api_base: str = GITHUB_API_BASE,
@@ -159,13 +160,16 @@ def provision_repository(
     owner_handle = repo.split("/", 1)[0]
     owners = [o.strip() for o in (codeowners or []) if o.strip()] or [f"@{owner_handle}"]
 
+    repo_is_private = False
     # 1. Inspect target repository
     try:
         _, repo_data = github_request(
             "GET", f"/repos/{repo}", token=token, api_base=api_base
         )
-        if not branch and isinstance(repo_data, dict) and repo_data.get("default_branch"):
-            target_branch = str(repo_data["default_branch"])
+        if isinstance(repo_data, dict):
+            if not branch and repo_data.get("default_branch"):
+                target_branch = str(repo_data["default_branch"])
+            repo_is_private = bool(repo_data.get("private"))
         steps.append(
             ProvisionStep(
                 "inspect-repo",
@@ -517,6 +521,7 @@ def provision_repository(
         "allow_deletions": False,
         "required_conversation_resolution": True,
     }
+    branch_protection_skipped_free_private = False
     try:
         github_request(
             "PUT",
@@ -534,52 +539,71 @@ def provision_repository(
             )
         )
     except GitHubAPIError as exc:
-        steps.append(
-            ProvisionStep(
-                "branch-protection",
-                f"Apply branch protection on {target_branch}",
-                "fail",
-                f"HTTP {exc.status}: {exc.message}",
+        if github_plan == "free" and repo_is_private and exc.status == 403:
+            branch_protection_skipped_free_private = True
+            steps.append(
+                ProvisionStep(
+                    "branch-protection",
+                    f"Apply branch protection on {target_branch}",
+                    "warn",
+                    "GitHub Free plan does not enforce branch protection on private repos (HTTP 403). "
+                    "Upgrade to GitHub Team or switch repo visibility to Public to lock main.",
+                )
             )
-        )
+        else:
+            steps.append(
+                ProvisionStep(
+                    "branch-protection",
+                    f"Apply branch protection on {target_branch}",
+                    "fail",
+                    f"HTTP {exc.status}: {exc.message}",
+                )
+            )
 
     # 9. Read-back verification (never trust write alone; brief retry for GitHub read-replica lag)
     try:
         issues: list[str] = []
         got_checks: list[str] = []
+        got_approvals = 0
         expected_sorted = sorted(checks)
         for attempt in range(3):
             _, rb_repo = github_request(
                 "GET", f"/repos/{repo}", token=token, api_base=api_base
             )
-            _, rb_prot = github_request(
-                "GET",
-                f"/repos/{repo}/branches/{target_branch}/protection",
-                token=token,
-                api_base=api_base,
-            )
             issues = []
             if not (isinstance(rb_repo, dict) and rb_repo.get("delete_branch_on_merge") is True):
                 issues.append("delete_branch_on_merge != true")
-            if not (isinstance(rb_prot, dict) and (rb_prot.get("enforce_admins") or {}).get("enabled") is True):
-                issues.append("enforce_admins not enabled")
-            if not (
-                isinstance(rb_prot, dict)
-                and (rb_prot.get("required_pull_request_reviews") or {}).get("require_code_owner_reviews") is True
-            ):
-                issues.append("require_code_owner_reviews not enabled")
-            got_approvals = int(
-                ((rb_prot.get("required_pull_request_reviews") or {}).get("required_approving_review_count") or 0)
-            ) if isinstance(rb_prot, dict) else 0
-            if got_approvals < int(required_approvals):
-                issues.append(
-                    f"required_approving_review_count={got_approvals} < expected {required_approvals}"
+            if not branch_protection_skipped_free_private:
+                _, rb_prot = github_request(
+                    "GET",
+                    f"/repos/{repo}/branches/{target_branch}/protection",
+                    token=token,
+                    api_base=api_base,
                 )
-            if not (
-                isinstance(rb_prot, dict)
-                and (rb_prot.get("required_status_checks") or {}).get("strict") is True
-            ):
-                issues.append("strict status checks not enabled")
+                if not (isinstance(rb_prot, dict) and (rb_prot.get("enforce_admins") or {}).get("enabled") is True):
+                    issues.append("enforce_admins not enabled")
+                if not (
+                    isinstance(rb_prot, dict)
+                    and (rb_prot.get("required_pull_request_reviews") or {}).get("require_code_owner_reviews") is True
+                ):
+                    issues.append("require_code_owner_reviews not enabled")
+                got_approvals = int(
+                    ((rb_prot.get("required_pull_request_reviews") or {}).get("required_approving_review_count") or 0)
+                ) if isinstance(rb_prot, dict) else 0
+                if got_approvals < int(required_approvals):
+                    issues.append(
+                        f"required_approving_review_count={got_approvals} < expected {required_approvals}"
+                    )
+                if not (
+                    isinstance(rb_prot, dict)
+                    and (rb_prot.get("required_status_checks") or {}).get("strict") is True
+                ):
+                    issues.append("strict status checks not enabled")
+                got_checks = sorted(
+                    (rb_prot.get("required_status_checks") or {}).get("contexts") or []
+                ) if isinstance(rb_prot, dict) else []
+                if got_checks != expected_sorted:
+                    issues.append(f"checks mismatch (got {len(got_checks)}, expected {len(expected_sorted)})")
             if isinstance(rb_repo, dict) and rb_repo.get("private") is not True:
                 try:
                     _, rb_fork = github_request(
@@ -597,11 +621,6 @@ def provision_repository(
                         )
                 except GitHubAPIError:
                     pass
-            got_checks = sorted(
-                (rb_prot.get("required_status_checks") or {}).get("contexts") or []
-            ) if isinstance(rb_prot, dict) else []
-            if got_checks != expected_sorted:
-                issues.append(f"checks mismatch (got {len(got_checks)}, expected {len(expected_sorted)})")
             if not issues or attempt == 2:
                 break
             time.sleep(1.5)
@@ -613,6 +632,15 @@ def provision_repository(
                     "Read-back verify live GitHub enforcement",
                     "fail",
                     "Read-back mismatch: " + "; ".join(issues),
+                )
+            )
+        elif branch_protection_skipped_free_private:
+            steps.append(
+                ProvisionStep(
+                    "readback-verify",
+                    "Read-back verify live GitHub enforcement",
+                    "warn",
+                    "Verified delete_branch_on_merge=true; branch protection skipped on GitHub Free private repo.",
                 )
             )
         else:

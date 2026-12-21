@@ -17,7 +17,157 @@ from pathlib import Path
 from typing import Any
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
+VALID_TIERS = ("1", "2", "3")
+VALID_VISIBILITIES = ("public", "private")
+VALID_PLANS = ("free", "team")
+VALID_TEMPLATES = ("empty-hardened", "static-site-tier3", "python-fastapi-tier1")
 DEFAULT_SEALED_ADMIN_ROOT = Path("/etc/dark-factory")
+
+
+def validate_repo_name(name: str) -> str:
+    cleaned = name.strip()
+    if not REPO_NAME_RE.match(cleaned) or ".." in cleaned or "/" in cleaned:
+        raise ValueError(
+            f"Invalid repository name {name!r}: use letters, digits, '.', '-', '_' (no slashes or '..')."
+        )
+    return cleaned
+
+
+@dataclass
+class StarterRepoSpec:
+    name: str
+    tier: str = "3"
+    visibility: str = "public"
+    create_holdout: bool = False
+    template: str = "empty-hardened"
+    description: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "StarterRepoSpec":
+        known = {f.name for f in cls.__dataclass_fields__.values()}
+        filtered = {k: v for k, v in data.items() if k in known}
+        return cls(**filtered)
+
+
+@dataclass
+class OrgBlueprint:
+    org_name: str
+    account_type: str = "organization"  # "organization" | "personal"
+    github_plan: str = "free"  # "free" | "team"
+    codeowners: list[str] = field(default_factory=list)
+    required_approvals: int = 1
+    fork_pr_policy: str = "all_external_contributors"
+    default_branch: str = "main"
+    central_gate_repo_name: str = "platform-gates"
+    central_gate_visibility: str = "public"
+    starter_repos: list[StarterRepoSpec] = field(default_factory=list)
+    coolify_url: str | None = None
+    alert_webhook_configured: bool = False
+    use_gh_secrets_helper: bool = False
+
+    def validate(self) -> list[str]:
+        """Validate blueprint fields (raising ValueError on errors) and return advisory warnings."""
+        warnings: list[str] = []
+        self.org_name = self.org_name.strip()
+        if not self.org_name or "/" in self.org_name or " " in self.org_name:
+            raise ValueError(f"Invalid GitHub owner/organization name: {self.org_name!r}")
+        if self.account_type not in ("organization", "personal"):
+            raise ValueError("account_type must be 'organization' or 'personal'.")
+        if self.github_plan not in VALID_PLANS:
+            raise ValueError("github_plan must be 'free' or 'team'.")
+        if self.central_gate_visibility not in VALID_VISIBILITIES:
+            raise ValueError("central_gate_visibility must be 'public' or 'private'.")
+        self.central_gate_repo_name = validate_repo_name(self.central_gate_repo_name)
+        if self.required_approvals < 0:
+            raise ValueError("required_approvals must be >= 0.")
+        self.default_branch = self.default_branch.strip() or "main"
+        normalized_owners: list[str] = []
+        for raw in self.codeowners:
+            h = str(raw).strip()
+            if not h:
+                continue
+            normalized_owners.append(h if h.startswith("@") else f"@{h}")
+        self.codeowners = normalized_owners or [f"@{self.org_name}"]
+
+        if self.required_approvals >= 1 and len(self.codeowners) < 2:
+            warnings.append(
+                "Only 1 CODEOWNER handle configured with required_approvals >= 1. "
+                "Add a second human reviewer or team (e.g. @org/reviewers) to avoid self-approval deadlocks on human-authored PRs."
+            )
+        if self.github_plan == "free" and self.central_gate_visibility == "private":
+            warnings.append(
+                f"GitHub Free plan does not enforce branch protection on private repo '{self.central_gate_repo_name}'. "
+                "Set visibility to Public or upgrade to GitHub Team."
+            )
+
+        seen_names: set[str] = {self.central_gate_repo_name.lower()}
+        for spec in self.starter_repos:
+            spec.name = validate_repo_name(spec.name)
+            if spec.tier not in VALID_TIERS:
+                raise ValueError(f"Invalid tier {spec.tier!r} for repo {spec.name!r}; expected 1, 2, or 3.")
+            if spec.visibility not in VALID_VISIBILITIES:
+                raise ValueError(f"Invalid visibility {spec.visibility!r} for repo {spec.name!r}.")
+            if spec.template not in VALID_TEMPLATES:
+                raise ValueError(
+                    f"Invalid template {spec.template!r} for repo {spec.name!r}; expected {VALID_TEMPLATES}."
+                )
+            lowered = spec.name.lower()
+            if lowered in seen_names:
+                raise ValueError(f"Duplicate repository name in blueprint: {spec.name!r}")
+            seen_names.add(lowered)
+            if spec.create_holdout:
+                holdout_name = f"{spec.name}-holdout"
+                if holdout_name.lower() in seen_names:
+                    raise ValueError(f"Holdout repository name collides in blueprint: {holdout_name!r}")
+                seen_names.add(holdout_name.lower())
+            if self.github_plan == "free" and spec.visibility == "private":
+                warnings.append(
+                    f"GitHub Free plan does not enforce branch protection on private repo '{spec.name}'. "
+                    "Set visibility to Public or upgrade to GitHub Team."
+                )
+
+        if self.coolify_url:
+            cleaned_url = self.coolify_url.strip()
+            if cleaned_url and not (cleaned_url.startswith("http://") or cleaned_url.startswith("https://")):
+                raise ValueError("coolify_url must start with http:// or https://")
+            self.coolify_url = cleaned_url or None
+        else:
+            self.coolify_url = None
+        return warnings
+
+    def needs_secrets_step(self) -> bool:
+        return bool(self.coolify_url or any(s.create_holdout for s in self.starter_repos))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "org_name": self.org_name,
+            "account_type": self.account_type,
+            "github_plan": self.github_plan,
+            "codeowners": list(self.codeowners),
+            "required_approvals": int(self.required_approvals),
+            "fork_pr_policy": self.fork_pr_policy,
+            "default_branch": self.default_branch,
+            "central_gate_repo_name": self.central_gate_repo_name,
+            "central_gate_visibility": self.central_gate_visibility,
+            "starter_repos": [s.to_dict() for s in self.starter_repos],
+            "coolify_url": self.coolify_url,
+            "alert_webhook_configured": bool(self.alert_webhook_configured),
+            "use_gh_secrets_helper": bool(self.use_gh_secrets_helper),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "OrgBlueprint":
+        known = {f.name for f in cls.__dataclass_fields__.values()}
+        filtered = {k: v for k, v in data.items() if k in known}
+        raw_repos = filtered.get("starter_repos") or []
+        filtered["starter_repos"] = [
+            StarterRepoSpec.from_dict(r) if isinstance(r, dict) else r for r in raw_repos
+        ]
+        return cls(**filtered)
 
 
 def default_config_root() -> Path:
@@ -82,6 +232,13 @@ class CompanyProfile:
     central_gate_repo: str | None = None
     central_gate_ref: str | None = None
     default_codeowners: list[str] = field(default_factory=list)
+    # Wizard v2 Blueprint & guided org-bootstrap state (strictly secret-free).
+    blueprint: dict[str, Any] | None = None
+    bootstrap_state: dict[str, Any] = field(default_factory=dict)
+    github_plan: str = "free"
+    required_approvals: int = 1
+    admin_repository_selection: str | None = None
+    coder_repository_selection: str | None = None
     created_at: str = field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -97,6 +254,44 @@ class CompanyProfile:
         known = {f.name for f in cls.__dataclass_fields__.values()}
         filtered = {k: v for k, v in data.items() if k in known}
         return cls(**filtered)
+
+
+def compute_next_step(profile: CompanyProfile | None) -> str:
+    """Return the first incomplete step in the guided 6-step Wizard v2 flow."""
+    if profile is None:
+        return "blueprint"
+    st = profile.bootstrap_state or {}
+    if not profile.blueprint and not st.get("blueprint_saved"):
+        return "blueprint"
+    if not (profile.admin_app_id and profile.admin_installation_id):
+        return "admin"
+    if not st.get("platform_gates_bootstrapped"):
+        return "bootstrap"
+    if not (profile.app_id and profile.installation_id and st.get("coder_scope_verified")):
+        return "coder"
+    bp = OrgBlueprint.from_dict(profile.blueprint) if profile.blueprint else None
+    if bp and bp.needs_secrets_step() and not st.get("secrets_done"):
+        return "secrets"
+    return "verify"
+
+
+def export_blueprint(profile: CompanyProfile) -> dict[str, Any]:
+    """Export a sanitized, reusable OrgBlueprint with zero App IDs, keys, or tokens."""
+    if profile.blueprint:
+        bp = OrgBlueprint.from_dict(profile.blueprint)
+        return bp.to_dict()
+    gate_name = "platform-gates"
+    if profile.central_gate_repo and "/" in profile.central_gate_repo:
+        gate_name = profile.central_gate_repo.split("/", 1)[1]
+    bp = OrgBlueprint(
+        org_name=profile.owner,
+        account_type=profile.account_type,
+        github_plan=profile.github_plan if profile.github_plan in VALID_PLANS else "free",
+        codeowners=list(profile.default_codeowners or [f"@{profile.owner}"]),
+        required_approvals=int(profile.required_approvals),
+        central_gate_repo_name=gate_name,
+    )
+    return bp.to_dict()
 
 
 class ConfigStore:
