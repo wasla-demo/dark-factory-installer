@@ -419,6 +419,7 @@
           <span class="pill deny">✗ Secrets / Environments: No Access</span>
         </div>
 
+        <div id="coderNoReposWarn"></div>
         <div id="coderScopeGuide" class="scope-grid"></div>
 
         <div class="actions" style="margin-top:16px;">
@@ -757,6 +758,7 @@ function startNewOrg() {
 function selectCompany(slug) {
   ACTIVE = STATE.companies.find(c => c.slug === slug) || null;
   if (!ACTIVE) { startNewOrg(); return; }
+  document.getElementById('activeCompany').value = ACTIVE.slug;
   const bp = ACTIVE.blueprint || {
     org_name: ACTIVE.owner,
     account_type: ACTIVE.account_type || 'organization',
@@ -818,6 +820,7 @@ function renderContext() {
     document.getElementById('coderInfo').textContent = 'Save your Blueprint first.';
     document.getElementById('coderBadge').textContent = 'Not Created';
     document.getElementById('bootstrapPreview').textContent = 'Save your Blueprint in Step 1 and install the Provisioner App in Step 2.';
+    document.getElementById('coderNoReposWarn').innerHTML = '';
     document.getElementById('coderScopeGuide').innerHTML = '';
     document.getElementById('secretsLinks').innerHTML = '';
     document.getElementById('agentSnippet').textContent = 'Select a company to generate agent setup commands.';
@@ -877,6 +880,12 @@ function renderContext() {
 
   const allowList = starters.map(r => `${ACTIVE.owner}/${r.name}`);
   const denyList = [gateFull].concat(starters.filter(r => r.create_holdout).map(r => `${ACTIVE.owner}/${r.name}-holdout`));
+  const noReposEl = document.getElementById('coderNoReposWarn');
+  if (allowList.length === 0) {
+    noReposEl.innerHTML = `<div class="warn-box"><div><strong>No app repositories exist in your Blueprint yet.</strong></div><div class="tiny" style="color:#fde68a;margin-top:4px;">GitHub won't save <em>Only select repositories</em> with 0 repos selected, and you must NEVER install the AI Coder App on <strong>All repositories</strong> or on <code>${esc(gateFull)}</code>. Add your first app repo in Step 1 and run Bootstrap first, then select only that repo here.</div><div class="actions" style="margin-top:8px;"><button class="primary sm" onclick="goStep('blueprint');if(!STARTER_REPOS.length)addStarterRow();">+ Add 1st App Repo in Step 1 →</button></div></div>`;
+  } else {
+    noReposEl.innerHTML = '';
+  }
   document.getElementById('coderScopeGuide').innerHTML = `
     <div class="scope-box allow">
       <strong style="color:#4ade80;font-size:12.5px;">✓ SELECT ONLY THESE REPOS:</strong>
@@ -996,7 +1005,9 @@ async function launchManifest(role) {
 
 function openInstall(role) {
   if (!ACTIVE) return;
-  const url = role === 'admin' ? ACTIVE.admin_install_url : ACTIVE.install_url;
+  const url = role === 'admin'
+    ? (ACTIVE.admin_manage_install_url || ACTIVE.admin_install_url)
+    : (ACTIVE.manage_install_url || ACTIVE.install_url);
   if (url) window.open(url, '_blank');
 }
 

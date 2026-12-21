@@ -57,6 +57,55 @@ class TestWizardV2Endpoints(unittest.TestCase):
         self.assertIn("Wizard v2", html)
         self.assertNotIn("wasla-demo", html)
         self.assertNotIn("qbizns", html)
+        self.assertIn("manage_install_url", html)
+        self.assertIn("activeCompany').value = ACTIVE.slug", html)
+        self.assertIn("coderNoReposWarn", html)
+
+    def test_manage_install_urls_for_org_and_personal(self) -> None:
+        org_prof = CompanyProfile(
+            slug="acme-org",
+            owner="AcmeOrg",
+            account_type="organization",
+            app_id=10,
+            app_slug="acme-coder",
+            installation_id=991,
+            admin_app_id=11,
+            admin_app_slug="acme-admin",
+            admin_installation_id=992,
+        )
+        pers_prof = CompanyProfile(
+            slug="solo-dev",
+            owner="solodev",
+            account_type="personal",
+            app_id=20,
+            app_slug="solo-coder",
+            installation_id=881,
+            admin_app_id=21,
+            admin_app_slug="solo-admin",
+            admin_installation_id=882,
+        )
+        self.store.save_profile(org_prof)
+        self.store.save_profile(pers_prof)
+        status, state = self._get("/api/state")
+        self.assertEqual(status, 200)
+        assert isinstance(state, dict)
+        by_slug = {c["slug"]: c for c in state["companies"]}
+        self.assertEqual(
+            by_slug["acme-org"]["manage_install_url"],
+            "https://github.com/organizations/AcmeOrg/settings/installations/991",
+        )
+        self.assertEqual(
+            by_slug["acme-org"]["admin_manage_install_url"],
+            "https://github.com/organizations/AcmeOrg/settings/installations/992",
+        )
+        self.assertEqual(
+            by_slug["solo-dev"]["manage_install_url"],
+            "https://github.com/settings/installations/881",
+        )
+        self.assertEqual(
+            by_slug["solo-dev"]["admin_manage_install_url"],
+            "https://github.com/settings/installations/882",
+        )
 
     def test_blueprint_save_export_and_csrf_enforced(self) -> None:
         bad_status, _ = self._post("/api/blueprint", {"slug": "acme"}, csrf="wrong")

@@ -196,6 +196,16 @@ class WizardState:
         self.store.save_profile(profile)
         return profile
 
+    def _manage_installation_url(
+        owner: str, account_type: str, installation_id: int | None
+    ) -> str | None:
+        if not installation_id:
+            return None
+        if account_type == "organization":
+            safe_org = urllib.parse.quote(owner.strip(), safe="")
+            return f"https://github.com/organizations/{safe_org}/settings/installations/{int(installation_id)}"
+        return f"https://github.com/settings/installations/{int(installation_id)}"
+
     def serialize_companies(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for p in self.store.list_companies():
@@ -206,6 +216,9 @@ class WizardState:
                 if p.app_slug
                 else None
             )
+            d["manage_install_url"] = WizardState._manage_installation_url(
+                p.owner, p.account_type, p.installation_id
+            )
             d["has_admin_private_key"] = self.store.has_admin_private_key(p.slug)
             d["admin_key_status"] = self.store.admin_key_status(p.slug)
             d["admin_key_exposed_in_home"] = self.store.is_admin_key_exposed_in_home(p.slug)
@@ -214,6 +227,9 @@ class WizardState:
                 f"https://github.com/apps/{p.admin_app_slug}/installations/new"
                 if p.admin_app_slug
                 else None
+            )
+            d["admin_manage_install_url"] = WizardState._manage_installation_url(
+                p.owner, p.account_type, p.admin_installation_id
             )
             d["next_step"] = compute_next_step(p)
             if p.blueprint:
