@@ -27,10 +27,16 @@ from .secrets_helper import check_gh_auth, delete_repo_secret
 
 DARK_FACTORY_MANAGED_FILES: tuple[str, ...] = (
     ".github/workflows/dark-factory-security.yml",
+    ".github/workflows/pr-governance.yml",
+    ".github/workflows/deploy.yml",
+    ".github/dependabot.yml",
+    ".github/release.yml",
+    ".github/copilot-instructions.md",
     ".gates/security-policy.json",
     ".gates/pins.json",
     "CODEOWNERS",
     "AGENTS.md",
+    "CLAUDE.md",
 )
 
 
@@ -55,6 +61,8 @@ def _classify_repo_role(full_name: str, profile: CompanyProfile, bp: OrgBlueprin
     )
     if gate_full and lowered == gate_full:
         return "platform-gates"
+    if lowered.endswith("/.github"):
+        return "org-health"
     if lowered.endswith("-holdout") or lowered.endswith("_holdout"):
         return "holdout"
     if bp and any(f"{bp.org_name}/{s.name}".lower() == lowered for s in bp.starter_repos):

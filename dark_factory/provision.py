@@ -146,6 +146,7 @@ def provision_repository(
     github_plan: str = "team",  # "free" | "team"
     scaffold_mode: str = "pr",  # "pr" | "skip"
     overwrite_files: bool = False,
+    sync_labels: bool = False,
     api_base: str = GITHUB_API_BASE,
 ) -> ProvisionReport:
     """Automate full repo onboarding, security hardening, branch protection, and read-back."""
@@ -362,28 +363,36 @@ def provision_repository(
                 )
             )
 
-    # 4. Harden repository settings (auto-delete head branches)
+    # 4. Harden repository settings (auto-delete head branches + squash-only merges)
     try:
         github_request(
             "PATCH",
             f"/repos/{repo}",
             token=token,
-            data={"delete_branch_on_merge": True},
+            data={
+                "delete_branch_on_merge": True,
+                "allow_squash_merge": True,
+                "allow_merge_commit": False,
+                "allow_rebase_merge": False,
+                "squash_merge_commit_title": "PR_TITLE",
+                "squash_merge_commit_message": "PR_BODY",
+                "allow_update_branch": True,
+            },
             api_base=api_base,
         )
         steps.append(
             ProvisionStep(
                 "delete-branch-on-merge",
-                "Enable auto-delete head branches on merge",
+                "Enforce squash-only merges & auto-delete head branches",
                 "pass",
-                "Enabled delete_branch_on_merge=true.",
+                "Enabled delete_branch_on_merge=true, squash-only (PR_TITLE/PR_BODY), and allow_update_branch=true.",
             )
         )
     except GitHubAPIError as exc:
         steps.append(
             ProvisionStep(
                 "delete-branch-on-merge",
-                "Enable auto-delete head branches on merge",
+                "Enforce squash-only merges & auto-delete head branches",
                 "fail",
                 f"HTTP {exc.status}: {exc.message}",
             )
@@ -510,11 +519,12 @@ def provision_repository(
     protection_body = {
         "required_status_checks": {"strict": True, "contexts": checks},
         "enforce_admins": True,
+        "required_linear_history": True,
         "required_pull_request_reviews": {
             "required_approving_review_count": int(required_approvals),
             "dismiss_stale_reviews": True,
             "require_code_owner_reviews": True,
-            "require_last_push_approval": False,
+            "require_last_push_approval": int(required_approvals) >= 1,
         },
         "restrictions": None,
         "allow_force_pushes": False,
@@ -559,6 +569,73 @@ def provision_repository(
                     f"HTTP {exc.status}: {exc.message}",
                 )
             )
+
+    # 8b. Protect release tags (`v*`) via GitHub Ruleset (graceful warn if unsupported)
+    if not branch_protection_skipped_free_private:
+        try:
+            _, existing_rulesets = github_request(
+                "GET", f"/repos/{repo}/rulesets", token=token, api_base=api_base
+            )
+            has_tag_rs = isinstance(existing_rulesets, list) and any(
+                isinstance(rs, dict) and rs.get("name") == "dark-factory-release-tags"
+                for rs in existing_rulesets
+            )
+            if has_tag_rs:
+                steps.append(
+                    ProvisionStep(
+                        "tag-ruleset",
+                        "Protect release tags (v*)",
+                        "pass",
+                        "Ruleset 'dark-factory-release-tags' already active.",
+                    )
+                )
+            else:
+                github_request(
+                    "POST",
+                    f"/repos/{repo}/rulesets",
+                    token=token,
+                    data={
+                        "name": "dark-factory-release-tags",
+                        "target": "tag",
+                        "enforcement": "active",
+                        "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+                        "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}],
+                    },
+                    api_base=api_base,
+                )
+                steps.append(
+                    ProvisionStep(
+                        "tag-ruleset",
+                        "Protect release tags (v*)",
+                        "pass",
+                        "Created active tag ruleset blocking deletion/force-push on refs/tags/v*.",
+                    )
+                )
+        except GitHubAPIError as exc:
+            steps.append(
+                ProvisionStep(
+                    "tag-ruleset",
+                    "Protect release tags (v*)",
+                    "warn",
+                    f"Tag ruleset skipped (HTTP {exc.status}: {exc.message}).",
+                )
+            )
+
+    # 8c. Optional enterprise label sync
+    if sync_labels:
+        from .labels import sync_repository_labels
+
+        lbl_res = sync_repository_labels(
+            repo=repo, token=token, prune_defaults=True, api_base=api_base
+        )
+        steps.append(
+            ProvisionStep(
+                "enterprise-labels",
+                "Sync enterprise label taxonomy",
+                str(lbl_res.get("status", "pass")),
+                str(lbl_res.get("detail", "")),
+            )
+        )
 
     # 9. Read-back verification (never trust write alone; brief retry for GitHub read-replica lag)
     try:

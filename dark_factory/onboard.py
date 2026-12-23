@@ -265,29 +265,84 @@ def build_scaffold_files(
         if holdout_repo
         else ""
     )
-    agents_md = f"""# AGENTS.md
+    agents_md = f"""# AGENTS.md — Enterprise AI Operating Contract
 
 This repository is protected by the **Dark Factory** deterministic gate ({tier_cfg['name']}).
 Every pull request is verified automatically without relying on an AI model to self-grade.
 
-## Rules for AI Coding Agents
-- Work through your scoped GitHub App installation token (`contents: write`, `pull_requests: write`).
-- Always open a Pull Request against `main`. Never attempt direct pushes to `main`.
-- Never edit or weaken tests, suppressions, or gate policies to turn a red check green.
+## 1. Authorized Work ("No Ticket, No Merge")
+- Only pick up GitHub Issues labeled **`ai/ready`** by a human owner.
+- Use your scoped GitHub App token (`contents: write`, `pull_requests: write`, `issues: read`, `checks: read`).
+- Read the linked Issue carefully (acceptance criteria, allowed paths, forbidden paths).
+
+## 2. Branches, Commits & Pull Requests
+- Always branch from `main` using a structured name: `ai/<issue>-<short-slug>`, `feat/<slug>`, `fix/<slug>`, `chore/<slug>`, `docs/<slug>`, or `refactor/<slug>`.
+- Use **Conventional Commits & PR Titles**: `type(scope): description` (squash-merge uses `PR_TITLE`).
+- Every PR description must explain **Summary + Verification Evidence** and link its ticket (`Closes #<issue>` or `Refs #<issue>`).
+- Never attempt direct pushes or force-pushes to `main`.
+
+## 3. Blast-Radius & Anti-Tamper Rules (Strictly Enforced)
+- Keep PRs small and focused (default cap: **<= 800 changed lines** and **<= 25 files**).
+- **Never** add silent suppressions (`nosemgrep`, `@ts-ignore`, `@ts-expect-error`, `eslint-disable`, `# noqa`, `# type: ignore`, `#[allow(unsafe_code)]`) or delete/skip tests to turn a red check green.
+- If a rule truly needs an exception, pause, explain why, and ask a human reviewer to apply an `override/*` label.
 {holdout_note}
-## Protected Control-Plane Paths (Human Code Owner Required)
+## 4. Protected Control-Plane Paths (Human Code Owner Required)
 - `.gates/`
 - `.github/workflows/`
 - `.semgrep/`
 - `CODEOWNERS`
 - `.dockerignore`
 
-Your GitHub App intentionally does **not** have `workflows: write` permission — GitHub blocks workflow edits at the server level.
+Your GitHub App intentionally does **not** have `workflows: write`, `administration`, `secrets`, or `issues: write` permission — GitHub enforces these boundaries at the server level.
+"""
+
+    claude_md = (
+        "# CLAUDE.md\n\n"
+        "Read and strictly follow [AGENTS.md](./AGENTS.md) before making any changes, "
+        "creating branches, or opening pull requests.\n"
+    )
+    copilot_md = (
+        "# GitHub Copilot Instructions\n\n"
+        "Follow every rule in [AGENTS.md](../AGENTS.md): only work on `ai/ready` issues, "
+        "use Conventional PR Titles, link `Closes #<issue>`, stay within PR size caps, "
+        "and never add silent suppressions or delete/skip tests.\n"
+    )
+    release_yml = """changelog:
+  exclude:
+    labels:
+      - ignore-for-release
+  categories:
+    - title: "Security & Hardening"
+      labels:
+        - type/security
+        - area/security
+    - title: "Features"
+      labels:
+        - type/feature
+    - title: "Bug Fixes & Hotfixes"
+      labels:
+        - type/bug
+        - type/hotfix
+    - title: "Dependencies"
+      labels:
+        - area/deps
+    - title: "Maintenance & Refactors"
+      labels:
+        - type/chore
+        - type/refactor
+        - type/infra
+        - type/docs
+    - title: "Other Changes"
+      labels:
+        - "*"
 """
 
     files: dict[str, str] = {
         "CODEOWNERS": codeowners_content,
         "AGENTS.md": agents_md,
+        "CLAUDE.md": claude_md,
+        ".github/copilot-instructions.md": copilot_md,
+        ".github/release.yml": release_yml,
     }
     if not (central_gate_repo and tier == "3"):
         files[".gates/security-policy.json"] = json.dumps(policy, indent=2) + "\n"

@@ -259,6 +259,12 @@ class OrgBlueprint:
     coolify_url: str | None = None
     alert_webhook_configured: bool = False
     use_gh_secrets_helper: bool = False
+    # Enterprise AI Governance & Project Management defaults (Release 1 + 2).
+    enable_pr_governance: bool = True
+    enable_enterprise_labels: bool = True
+    create_org_dot_github: bool = True
+    max_pr_lines: int = 800
+    max_pr_files: int = 25
 
     def validate(self) -> list[str]:
         """Validate blueprint fields (raising ValueError on errors) and return advisory warnings."""
@@ -361,6 +367,12 @@ class OrgBlueprint:
             self.coolify_url = None
         if self.deploy_provider == "coolify" and self.deploy_endpoint:
             self.coolify_url = self.deploy_endpoint
+        self.max_pr_lines = int(self.max_pr_lines if self.max_pr_lines is not None else 800)
+        self.max_pr_files = int(self.max_pr_files if self.max_pr_files is not None else 25)
+        if self.max_pr_lines < 50:
+            raise ValueError("max_pr_lines must be >= 50.")
+        if self.max_pr_files < 1:
+            raise ValueError("max_pr_files must be >= 1.")
         return warnings
 
     def effective_deploy_provider(self, spec: StarterRepoSpec) -> str:
@@ -395,6 +407,11 @@ class OrgBlueprint:
             "coolify_url": self.coolify_url,
             "alert_webhook_configured": bool(self.alert_webhook_configured),
             "use_gh_secrets_helper": bool(self.use_gh_secrets_helper),
+            "enable_pr_governance": bool(self.enable_pr_governance),
+            "enable_enterprise_labels": bool(self.enable_enterprise_labels),
+            "create_org_dot_github": bool(self.create_org_dot_github),
+            "max_pr_lines": int(self.max_pr_lines),
+            "max_pr_files": int(self.max_pr_files),
         }
 
     @classmethod

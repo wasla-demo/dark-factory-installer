@@ -17,7 +17,7 @@ from typing import Any
 
 from .config import DEPLOY_PROVIDER_CATALOG, CompanyProfile, OrgBlueprint, StarterRepoSpec
 from .github_app import FORBIDDEN_PERMISSIONS, GITHUB_API_BASE, GitHubAPIError, github_request
-from .onboard import build_scaffold_files
+from .onboard import build_scaffold_files, required_checks_for_tier
 from .provision import provision_repository
 
 PLATFORM_GATES_TEMPLATE_DIR = Path(__file__).parent / "templates" / "platform_gates"
@@ -25,6 +25,7 @@ PLATFORM_GATES_REQUIRED_CHECKS: tuple[str, ...] = (
     "engine tests & pins check",
     "workflows (zizmor, actionlint)",
 )
+PR_GOVERNANCE_REQUIRED_CHECK = "pr-governance / pr-governance (ai & commit policy)"
 # Pinned non-root Python 3.12 slim base image digest used for python-fastapi-tier1 starter repos.
 PINNED_PYTHON_312_SLIM = (
     "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
@@ -236,6 +237,233 @@ def _render_deploy_caller(
     )
 
 
+def _render_pr_governance_caller(
+    *,
+    central_gate_repo: str,
+    central_gate_ref: str,
+    max_lines: int = 800,
+    max_files: int = 25,
+) -> str:
+    return (
+        "name: pr-governance\n\n"
+        f"# AI PR & Commit Governance gate pinned to {central_gate_repo}.\n"
+        "on:\n"
+        "  pull_request:\n"
+        "    types: [opened, edited, synchronize, reopened, labeled, unlabeled]\n\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "  pull-requests: write\n"
+        "  issues: write\n\n"
+        "jobs:\n"
+        "  pr-governance:\n"
+        f"    uses: {central_gate_repo}/.github/workflows/pr-governance-gate.yml@{central_gate_ref}\n"
+        "    with:\n"
+        f"      gates_repo: {central_gate_repo}\n"
+        f"      gates_ref: {central_gate_ref}\n"
+        "      require_issue: true\n"
+        f"      max_lines: {int(max_lines)}\n"
+        f"      max_files: {int(max_files)}\n"
+        "      block_suppressions: true\n"
+    )
+
+
+def _render_dependabot_yml(template: str, *, has_dockerfile: bool) -> str:
+    tpl = (template or "empty-hardened").strip().lower()
+    ecosystems: list[tuple[str, str]] = [("github-actions", "/")]
+    if tpl == "rust-axum":
+        ecosystems.append(("cargo", "/"))
+    elif tpl in ("nestjs-api", "nextjs-app", "node-ts"):
+        ecosystems.append(("npm", "/"))
+    elif tpl in ("python-fastapi", "python-fastapi-tier1"):
+        ecosystems.append(("pip", "/"))
+    if has_dockerfile:
+        ecosystems.append(("docker", "/"))
+
+    lines = ["version: 2", "updates:"]
+    for eco, directory in ecosystems:
+        lines.extend(
+            [
+                f'  - package-ecosystem: "{eco}"',
+                f'    directory: "{directory}"',
+                "    schedule:",
+                '      interval: "weekly"',
+                "    open-pull-requests-limit: 5",
+                "    labels:",
+                '      - "area/deps"',
+                '      - "type/chore"',
+            ]
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_org_dot_github_files(*, org: str, codeowners: list[str]) -> dict[str, str]:
+    """Render org-wide `<org>/.github` community health & project management templates."""
+    owners_line = _format_owners(codeowners, org)
+    return {
+        "CODEOWNERS": (
+            "# Org-wide templates & policies — protected by human Code Owners.\n"
+            f"* {owners_line}\n"
+        ),
+        "SECURITY.md": (
+            f"# Security Policy — {org}\n\n"
+            "Please report security vulnerabilities privately to the repository owners "
+            "instead of opening a public issue.\n\n"
+            "- Use GitHub Private Vulnerability Reporting on the affected repository when available.\n"
+            "- Do not attach live secrets, tokens, or customer data to public issues or PRs.\n"
+        ),
+        "CONTRIBUTING.md": (
+            f"# Contributing to {org}\n\n"
+            "Every repository in this organization follows **Dark Factory** engineering standards:\n\n"
+            "1. Start from a GitHub Issue (AI agents may only pick up issues labeled `ai/ready`).\n"
+            "2. Branch from `main` using `feat/`, `fix/`, `ai/`, `chore/`, `docs/`, or `refactor/`.\n"
+            "3. Use **Conventional PR Titles** (`type(scope): description`) and link `Closes #<issue>`.\n"
+            "4. Keep PRs focused (<= 800 lines / <= 25 files) and never silence security checks or skip tests.\n"
+            "5. All changes merge via **squash merge** after automated gates and human Code Owner approval.\n"
+        ),
+        "profile/README.md": (
+            f"# {org}\n\n"
+            "Protected by **Dark Factory** — deterministic security gates, least-privilege AI GitHub Apps, "
+            "standardized Issue/PR templates, and human-approved merges.\n"
+        ),
+        ".github/release.yml": (
+            "changelog:\n"
+            "  categories:\n"
+            '    - title: "Security & Hardening"\n'
+            "      labels: [type/security, area/security]\n"
+            '    - title: "Features"\n'
+            "      labels: [type/feature]\n"
+            '    - title: "Bug Fixes & Hotfixes"\n'
+            "      labels: [type/bug, type/hotfix]\n"
+            '    - title: "Dependencies"\n'
+            "      labels: [area/deps]\n"
+            '    - title: "Maintenance & Refactors"\n'
+            "      labels: [type/chore, type/refactor, type/infra, type/docs]\n"
+        ),
+        ".github/PULL_REQUEST_TEMPLATE.md": (
+            "## Summary\n"
+            "<!-- Describe what changed and why. -->\n\n"
+            "## Linked Issue\n"
+            "Closes #\n\n"
+            "## Author Type\n"
+            "- [ ] Human\n"
+            "- [ ] AI Agent (branch from `ai/ready` issue)\n\n"
+            "## Verification Evidence\n"
+            "<!-- Paste test results, commands run, or screenshots. -->\n\n"
+            "## Security & Safety Checklist\n"
+            "- [ ] No secrets, tokens, or `.env` values added\n"
+            "- [ ] No silent suppressions (`nosemgrep`, `@ts-ignore`, `# noqa`, etc.) or deleted/skipped tests\n"
+            "- [ ] Database migrations / breaking changes noted with rollback plan (if applicable)\n"
+        ),
+        ".github/ISSUE_TEMPLATE/config.yml": (
+            "blank_issues_enabled: false\n"
+        ),
+        ".github/ISSUE_TEMPLATE/ai-task.yml": (
+            "name: AI Engineering Task\n"
+            "description: Structured specification safe for AI agent pickup once labeled ai/ready\n"
+            'title: "[AI Task] "\n'
+            "labels: [type/feature, status/triage]\n"
+            "body:\n"
+            "  - type: textarea\n"
+            "    id: goal\n"
+            "    attributes:\n"
+            "      label: Goal & Context\n"
+            "      description: Clear problem statement and expected outcome.\n"
+            "    validations:\n"
+            "      required: true\n"
+            "  - type: textarea\n"
+            "    id: scope\n"
+            "    attributes:\n"
+            "      label: Allowed & Forbidden Paths\n"
+            "      placeholder: |\n"
+            "        Allowed: src/feature/, tests/test_feature.py\n"
+            "        Forbidden: .github/workflows/, .gates/, CODEOWNERS\n"
+            "    validations:\n"
+            "      required: true\n"
+            "  - type: textarea\n"
+            "    id: acceptance\n"
+            "    attributes:\n"
+            "      label: Acceptance Criteria & Verification\n"
+            "      placeholder: |\n"
+            "        - [ ] Unit tests cover happy path and edge cases\n"
+            "        - [ ] No new lint/security suppressions\n"
+            "    validations:\n"
+            "      required: true\n"
+            "  - type: dropdown\n"
+            "    id: priority\n"
+            "    attributes:\n"
+            "      label: Priority\n"
+            "      options:\n"
+            "        - priority/P2-medium\n"
+            "        - priority/P1-high\n"
+            "        - priority/P0-critical\n"
+            "        - priority/P3-low\n"
+        ),
+        ".github/ISSUE_TEMPLATE/bug-report.yml": (
+            "name: Bug Report\n"
+            "description: Report a defect or unexpected behavior\n"
+            'title: "[Bug] "\n'
+            "labels: [type/bug, status/triage]\n"
+            "body:\n"
+            "  - type: textarea\n"
+            "    id: summary\n"
+            "    attributes:\n"
+            "      label: What happened?\n"
+            "    validations:\n"
+            "      required: true\n"
+            "  - type: textarea\n"
+            "    id: repro\n"
+            "    attributes:\n"
+            "      label: Steps to Reproduce\n"
+            "    validations:\n"
+            "      required: true\n"
+            "  - type: textarea\n"
+            "    id: expected\n"
+            "    attributes:\n"
+            "      label: Expected Behavior\n"
+            "    validations:\n"
+            "      required: true\n"
+        ),
+        ".github/ISSUE_TEMPLATE/feature-request.yml": (
+            "name: Feature Request\n"
+            "description: Propose a new capability or enhancement\n"
+            'title: "[Feature] "\n'
+            "labels: [type/feature, status/triage]\n"
+            "body:\n"
+            "  - type: textarea\n"
+            "    id: problem\n"
+            "    attributes:\n"
+            "      label: Problem Statement\n"
+            "    validations:\n"
+            "      required: true\n"
+            "  - type: textarea\n"
+            "    id: proposal\n"
+            "    attributes:\n"
+            "      label: Proposed Solution\n"
+            "    validations:\n"
+            "      required: true\n"
+        ),
+        ".github/ISSUE_TEMPLATE/security-incident.yml": (
+            "name: Security / Hardening Task\n"
+            "description: Track a non-sensitive security hardening task (never paste live secrets)\n"
+            'title: "[Security] "\n'
+            "labels: [type/security, area/security, priority/P1-high]\n"
+            "body:\n"
+            "  - type: textarea\n"
+            "    id: risk\n"
+            "    attributes:\n"
+            "      label: Risk Description (No Secrets!)\n"
+            "    validations:\n"
+            "      required: true\n"
+            "  - type: textarea\n"
+            "    id: remediation\n"
+            "    attributes:\n"
+            "      label: Proposed Remediation & Verification\n"
+            "    validations:\n"
+            "      required: true\n"
+        ),
+    }
+
+
 def render_starter_app_files(
     *,
     org: str,
@@ -248,6 +476,9 @@ def render_starter_app_files(
     deploy_endpoint: str | None = None,
     deploy_region: str | None = None,
     deploy_health_url: str | None = None,
+    enable_pr_governance: bool = True,
+    max_pr_lines: int = 800,
+    max_pr_files: int = 25,
 ) -> dict[str, str]:
     """Render Dark Factory control-plane scaffold plus polyglot starter template files."""
     full_repo = f"{org}/{spec.name}"
@@ -503,6 +734,18 @@ def render_starter_app_files(
         )
         if deploy_yaml:
             files[".github/workflows/deploy.yml"] = deploy_yaml
+
+    if enable_pr_governance:
+        files[".github/workflows/pr-governance.yml"] = _render_pr_governance_caller(
+            central_gate_repo=central_gate_repo,
+            central_gate_ref=central_gate_ref,
+            max_lines=max_pr_lines,
+            max_files=max_pr_files,
+        )
+
+    files[".github/dependabot.yml"] = _render_dependabot_yml(
+        tpl, has_dockerfile=("Dockerfile" in files)
+    )
 
     return files
 
@@ -787,6 +1030,57 @@ def bootstrap_holdout_repo(
     }
 
 
+def bootstrap_org_dot_github(
+    *,
+    blueprint: OrgBlueprint,
+    token: str,
+    api_base: str = GITHUB_API_BASE,
+) -> dict[str, Any]:
+    """Create, atomically seed, and harden the org-wide `<org>/.github` community health repo."""
+    full_repo = f"{blueprint.org_name}/.github"
+    repo_data, created = create_org_repository(
+        org=blueprint.org_name,
+        name=".github",
+        account_type=blueprint.account_type,
+        private=False,
+        description=f"Org-wide Dark Factory Issue/PR templates, security policy, and profile for {blueprint.org_name}",
+        token=token,
+        api_base=api_base,
+    )
+    branch = str(repo_data.get("default_branch") or blueprint.default_branch or "main")
+    files = render_org_dot_github_files(org=blueprint.org_name, codeowners=blueprint.codeowners)
+    commit_sha, committed = commit_files_atomic(
+        repo=full_repo,
+        branch=branch,
+        files=files,
+        message="chore(dark-factory): bootstrap org-wide Issue/PR templates & governance docs",
+        token=token,
+        api_base=api_base,
+    )
+    prov = provision_repository(
+        repo=full_repo,
+        token=token,
+        tier="3",
+        codeowners=blueprint.codeowners,
+        branch=branch,
+        required_checks=[],
+        required_approvals=blueprint.required_approvals,
+        github_plan=blueprint.github_plan,
+        scaffold_mode="skip",
+        sync_labels=bool(blueprint.enable_enterprise_labels),
+        api_base=api_base,
+    )
+    return {
+        "repo": full_repo,
+        "branch": branch,
+        "created": created,
+        "committed": committed,
+        "commit_sha": commit_sha,
+        "passed": bool(prov.passed),
+        "provision": prov.to_dict(),
+    }
+
+
 def bootstrap_starter_repo(
     *,
     spec: StarterRepoSpec,
@@ -830,6 +1124,9 @@ def bootstrap_starter_repo(
         deploy_endpoint=blueprint.deploy_endpoint,
         deploy_region=blueprint.deploy_region,
         deploy_health_url=blueprint.deploy_health_url,
+        enable_pr_governance=bool(blueprint.enable_pr_governance),
+        max_pr_lines=int(blueprint.max_pr_lines),
+        max_pr_files=int(blueprint.max_pr_files),
     )
     commit_sha, committed = commit_files_atomic(
         repo=full_repo,
@@ -839,6 +1136,9 @@ def bootstrap_starter_repo(
         token=token,
         api_base=api_base,
     )
+    checks = required_checks_for_tier(spec.tier, central_gate_repo=central_full)
+    if blueprint.enable_pr_governance and spec.tier in ("1", "2"):
+        checks.append(PR_GOVERNANCE_REQUIRED_CHECK)
     prov = provision_repository(
         repo=full_repo,
         token=token,
@@ -848,9 +1148,11 @@ def bootstrap_starter_repo(
         central_gate_ref=central_gate_ref,
         branch=branch,
         holdout_repo=holdout_full,
+        required_checks=checks,
         required_approvals=blueprint.required_approvals,
         github_plan=blueprint.github_plan,
         scaffold_mode="skip",
+        sync_labels=bool(blueprint.enable_enterprise_labels),
         api_base=api_base,
     )
     return {
@@ -917,13 +1219,33 @@ def bootstrap_organization(
             }
         )
 
-    passed = bool(gate_res["passed"] and all(r["passed"] for r in repo_results))
+    dot_github_res: dict[str, Any] | None = None
+    if blueprint.account_type == "organization" and blueprint.create_org_dot_github:
+        dot_github_res = bootstrap_org_dot_github(blueprint=blueprint, token=token, api_base=api_base)
+        steps.append(
+            {
+                "id": f"org-health:{dot_github_res['repo']}",
+                "title": f"Bootstrap org-wide {dot_github_res['repo']} templates",
+                "status": "pass" if dot_github_res["passed"] else "fail",
+                "detail": (
+                    f"{'Created' if dot_github_res['created'] else 'Reused'} {dot_github_res['repo']} "
+                    f"@ {dot_github_res['commit_sha'][:12]} (Issue forms, PR template, SECURITY.md)."
+                ),
+            }
+        )
+
+    passed = bool(
+        gate_res["passed"]
+        and (dot_github_res["passed"] if dot_github_res else True)
+        and all(r["passed"] for r in repo_results)
+    )
     return {
         "passed": passed,
         "org": blueprint.org_name,
         "central_gate_repo": gate_res["repo"],
         "central_gate_ref": central_gate_ref,
         "platform_gates": gate_res,
+        "org_dot_github": dot_github_res,
         "repos": repo_results,
         "holdouts": holdout_results,
         "warnings": warnings,
