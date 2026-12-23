@@ -8,6 +8,7 @@ Security guarantees:
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ from typing import Any
 
 SECRET_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,99}$")
 REPO_FULL_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+ORG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}$")
 
 
 def check_gh_auth() -> dict[str, Any]:
@@ -122,6 +124,113 @@ def push_repo_variable(
         return True, f"Updated variable {name.strip()} on {target}."
     err = (proc.stderr or proc.stdout or "").strip()
     return False, f"gh variable set failed on {target}: {err[:240]}"
+
+
+def _gh_api_lines(path: str, jq_expr: str, *, env: dict[str, str] | None = None) -> tuple[bool, list[str]]:
+    proc = subprocess.run(
+        ["gh", "api", path, "--jq", jq_expr],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        timeout=8,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False, []
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    return True, lines
+
+
+def discover_org_reviewers(org: str, account_type: str = "organization") -> dict[str, Any]:
+    """Discover GitHub CODEOWNERS candidates via local `gh` CLI without exposing any tokens."""
+    cleaned_org = org.strip()
+    if cleaned_org and not ORG_NAME_RE.match(cleaned_org):
+        raise ValueError(
+            f"Invalid GitHub organization/account name: {org!r} (letters, digits, and '-' only)."
+        )
+    acct_type = (account_type or "organization").strip().lower()
+    if acct_type not in ("organization", "personal"):
+        acct_type = "organization"
+
+    auth = check_gh_auth()
+    gh_ok = bool(auth.get("installed") and auth.get("authenticated"))
+    raw_accounts = list(auth.get("accounts") or [])
+    local_accounts = [f"@{a}" for a in raw_accounts if a]
+
+    members: list[str] = []
+    teams: list[str] = []
+    detail = ""
+
+    if acct_type == "organization" and cleaned_org and gh_ok:
+        # Try default gh session first, then individual signed-in accounts via env GH_TOKEN.
+        attempts: list[dict[str, str] | None] = [None]
+        if len(raw_accounts) > 1:
+            for acct in raw_accounts:
+                tok_proc = subprocess.run(
+                    ["gh", "auth", "token", "--user", acct],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                tok = (tok_proc.stdout or "").strip()
+                if tok_proc.returncode == 0 and tok:
+                    env_copy = dict(os.environ)
+                    env_copy["GH_TOKEN"] = tok
+                    attempts.append(env_copy)
+
+        for env_map in attempts:
+            ok_m, m_lines = _gh_api_lines(f"orgs/{cleaned_org}/members", ".[].login", env=env_map)
+            if ok_m and m_lines:
+                members = [f"@{m}" for m in m_lines]
+                ok_t, t_lines = _gh_api_lines(f"orgs/{cleaned_org}/teams", ".[].slug", env=env_map)
+                if ok_t:
+                    teams = [f"@{cleaned_org}/{t}" for t in t_lines]
+                break
+
+        if members:
+            detail = f"Found {len(members)} member(s)" + (f" and {len(teams)} team(s)" if teams else "") + f" in {cleaned_org}."
+        else:
+            detail = f"Could not list members of '{cleaned_org}' via gh CLI — pick a signed-in account below or invite a reviewer on GitHub."
+    elif not gh_ok:
+        detail = "gh CLI is not signed in — type @username handles manually or run `gh auth login`."
+    elif acct_type == "personal" and cleaned_org:
+        detail = f"Personal account detected — suggested @{cleaned_org}."
+    else:
+        detail = "Enter an Organization name or click a signed-in account chip below."
+
+    # Deduplicate preserving order.
+    members = list(dict.fromkeys(members))
+    teams = list(dict.fromkeys(teams))
+    local_accounts = list(dict.fromkeys(local_accounts))
+
+    if acct_type == "organization" and members:
+        suggested = list(members)
+    elif acct_type == "personal" and cleaned_org:
+        suggested = [f"@{cleaned_org}"]
+    elif local_accounts:
+        suggested = [local_accounts[0]]
+    else:
+        suggested = []
+
+    invite_url = (
+        f"https://github.com/orgs/{cleaned_org}/people"
+        if acct_type == "organization" and cleaned_org
+        else None
+    )
+    return {
+        "org": cleaned_org,
+        "account_type": acct_type,
+        "gh_authenticated": gh_ok,
+        "members": members,
+        "teams": teams,
+        "local_accounts": local_accounts,
+        "suggested": suggested,
+        "invite_url": invite_url,
+        "detail": detail,
+    }
 
 
 def delete_repo_secret(
