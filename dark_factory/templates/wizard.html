@@ -1457,9 +1457,21 @@ async function executeUninstallUI() {
     renderStepsList('uninstallOutput', data.steps || []);
     const linksEl = document.getElementById('uninstallLinks');
     const links = data.manual_followup_links || [];
-    linksEl.innerHTML = links.length
-      ? `<div class="card"><strong>Manual Follow-Up Links (GitHub UI only):</strong><div class="actions" style="margin-top:10px;">${links.map(l => `<a class="link-btn" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a>`).join('')}</div></div>`
-      : '';
+    window._UNINSTALL_URLS = links.map(l => l.url);
+    if (links.length) {
+      const openAllBtn = links.length > 1
+        ? `<button type="button" class="primary sm" onclick="openAllUninstallLinks()">Open All Cleanup Tabs ↗</button>`
+        : '';
+      const rows = links.map((l, idx) => {
+        const copyBtn = l.copy_text
+          ? `<button type="button" class="secondary sm" data-copy="${esc(l.copy_text)}" onclick="copyAppSlug(this)">Copy ${esc(l.copy_text)}</button>`
+          : '';
+        return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;"><a class="link-btn" href="${esc(l.url)}" target="_blank" rel="noopener">${idx + 1}. ${esc(l.label)} ↗</a>${copyBtn}</div>`;
+      }).join('');
+      linksEl.innerHTML = `<div class="card"><strong>Both Apps are already disconnected (0 repo access, local keys deleted).</strong><div class="tiny" style="margin-top:4px;">Deleting empty App registrations requires GitHub Sudo Mode in the browser (optional cosmetic cleanup — re-installs automatically pick unique names if skipped).</div>${rows}<div class="actions" style="margin-top:12px;">${openAllBtn}</div></div>`;
+    } else {
+      linksEl.innerHTML = '';
+    }
     STATE.companies = data.companies || [];
     document.getElementById('uConfirmSlug').value = '';
     if (UNINSTALL_MODE === 'full' && payload.delete_local_profile) {
@@ -1482,6 +1494,24 @@ async function executeUninstallUI() {
   } finally {
     btn.textContent = 'Execute Uninstall';
     updateUninstallButton();
+  }
+}
+
+function openAllUninstallLinks() {
+  (window._UNINSTALL_URLS || []).forEach(u => {
+    window.open(u, '_blank', 'noopener');
+  });
+}
+
+async function copyAppSlug(btn) {
+  const txt = btn.dataset.copy || '';
+  try {
+    await navigator.clipboard.writeText(txt);
+    const prev = btn.textContent;
+    btn.textContent = 'Copied ✓';
+    setTimeout(() => { btn.textContent = prev; }, 1600);
+  } catch (_) {
+    showBanner(`Copy manually: ${txt}`, 'warn');
   }
 }
 

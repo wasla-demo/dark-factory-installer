@@ -23,6 +23,7 @@ from .github_app import (
     list_installation_repositories,
     mint_installation_token,
 )
+from .secrets_helper import check_gh_auth, delete_repo_secret
 
 DARK_FACTORY_MANAGED_FILES: tuple[str, ...] = (
     ".github/workflows/dark-factory-security.yml",
@@ -525,12 +526,35 @@ def build_uninstall_preview(
         coder_del = app_delete_settings_url(profile.owner, profile.account_type, profile.app_slug)
         admin_del = app_delete_settings_url(profile.owner, profile.account_type, profile.admin_app_slug)
         if coder_del:
-            followup_links.append({"label": f"Delete AI Coder App ({profile.app_slug})", "url": coder_del})
+            followup_links.append(
+                {
+                    "label": f"Delete empty AI Coder App ({profile.app_slug})",
+                    "url": coder_del,
+                    "copy_text": profile.app_slug or "",
+                }
+            )
         if admin_del:
-            followup_links.append({"label": f"Delete Admin Provisioner App ({profile.admin_app_slug})", "url": admin_del})
-        followup_links.append(
-            {"label": "Revoke any unused Fine-Grained PATs (e.g. HOLDOUT_TOKEN)", "url": "https://github.com/settings/personal-access-tokens"}
+            followup_links.append(
+                {
+                    "label": f"Delete empty Admin App ({profile.admin_app_slug})",
+                    "url": admin_del,
+                    "copy_text": profile.admin_app_slug or "",
+                }
+            )
+        has_holdout = any(r["role"] == "holdout" for r in repos_out)
+        used_secrets = bool(
+            has_holdout
+            or (bp and bp.needs_secrets_step())
+            or (profile.bootstrap_state or {}).get("secrets_done")
         )
+        if used_secrets:
+            followup_links.append(
+                {
+                    "label": "Revoke unused Fine-Grained PATs (e.g. HOLDOUT_TOKEN)",
+                    "url": "https://github.com/settings/personal-access-tokens",
+                    "copy_text": "",
+                }
+            )
 
     return {
         "company": cleaned,
@@ -634,8 +658,28 @@ def execute_uninstall(
                     }
                 )
 
+    # 1b. Best-effort delete HOLDOUT_TOKEN secret on kept (reverted) repos via local gh CLI
+    kept_repos = [r["repo"] for r in repo_results if r["passed"] and r["action"] == "revert"]
+    has_holdout_context = any(r["role"] == "holdout" for r in preview["repos"]) or bool(
+        (profile.bootstrap_state or {}).get("secrets_done")
+    )
+    if kept_repos and has_holdout_context:
+        gh_status = check_gh_auth()
+        if gh_status.get("authenticated"):
+            for kept in kept_repos:
+                ok_sec, sec_detail = delete_repo_secret(repo=kept, name="HOLDOUT_TOKEN")
+                steps.append(
+                    {
+                        "id": f"secret:{kept}:HOLDOUT_TOKEN",
+                        "title": f"Remove HOLDOUT_TOKEN secret on {kept}",
+                        "status": "pass" if ok_sec else "info",
+                        "detail": sec_detail,
+                    }
+                )
+
     # 2. Full mode: uninstall Coder App FIRST, then Admin Provisioner App LAST
     if mode == "full":
+        retired_names: list[str] = []
         if profile.app_id and profile.installation_id and store.has_private_key(cleaned):
             ok, detail = delete_app_installation(
                 profile.app_id,
@@ -647,6 +691,8 @@ def execute_uninstall(
             steps.append(
                 {"id": "app:coder", "title": f"Uninstall AI Coder App ({profile.app_slug or profile.app_id})", "status": "pass" if ok else "fail", "detail": detail}
             )
+            if ok and profile.app_slug:
+                retired_names.append(profile.app_slug)
             if not ok:
                 passed = False
         if profile.admin_app_id and profile.admin_installation_id and admin_key is not None and admin_loc != "sealed_unreadable":
@@ -660,8 +706,12 @@ def execute_uninstall(
             steps.append(
                 {"id": "app:admin", "title": f"Uninstall Admin Provisioner App ({profile.admin_app_slug or profile.admin_app_id})", "status": "pass" if ok else "fail", "detail": detail}
             )
+            if ok and profile.admin_app_slug:
+                retired_names.append(profile.admin_app_slug)
             if not ok:
                 passed = False
+        if retired_names:
+            store.record_retired_app_names(retired_names)
 
     # 3. Local cleanup (full) OR prune selected repos from profile (selected)
     local_cleanup: dict[str, Any] = {"removed_home_dir": False, "sealed_cleanup_command": None}

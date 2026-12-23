@@ -514,3 +514,49 @@ class ConfigStore:
             "home_dir": str(cdir),
             "sealed_cleanup_command": sealed_cleanup_command,
         }
+
+    def retired_apps_path(self) -> Path:
+        return self.root / "retired-app-names.json"
+
+    def load_retired_app_names(self) -> list[str]:
+        path = self.retired_apps_path()
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return sorted({str(x).strip().lower() for x in data if str(x).strip()})
+        except (OSError, json.JSONDecodeError):
+            pass
+        return []
+
+    def record_retired_app_names(self, names: list[str]) -> None:
+        cleaned = {str(n).strip().lower() for n in names if n and str(n).strip()}
+        if not cleaned:
+            return
+        merged = sorted(set(self.load_retired_app_names()) | cleaned)
+        self._ensure_dir(self.root)
+        target = self.retired_apps_path()
+        tmp = self.root / ".retired-app-names.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(merged, fh, indent=2)
+                fh.write("\n")
+        except Exception:
+            if tmp.exists():
+                tmp.unlink()
+            raise
+        os.replace(tmp, target)
+        os.chmod(target, 0o600)
+        self._chown_to_sudo_owner(target)
+
+    def choose_available_app_name(self, base_name: str) -> str:
+        retired = set(self.load_retired_app_names())
+        candidate = base_name.strip()
+        if candidate.lower() not in retired:
+            return candidate
+        idx = 2
+        while f"{candidate}-{idx}".lower() in retired:
+            idx += 1
+        return f"{candidate}-{idx}"

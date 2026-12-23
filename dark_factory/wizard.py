@@ -785,7 +785,13 @@ def make_handler(wizard_state: WizardState):
                     if account_type not in ("personal", "organization"):
                         raise ValueError("account_type must be 'personal' or 'organization'.")
                     default_suffix = "df-admin" if role == "admin" else "df-coder"
-                    app_name = str(body.get("app_name", "")).strip() or f"{slug}-{default_suffix}"
+                    default_name = f"{slug}-{default_suffix}"
+                    requested_name = str(body.get("app_name", "")).strip()
+                    auto_unique = bool(body.get("auto_unique", True))
+                    if not requested_name or (auto_unique and requested_name.lower() == default_name.lower()):
+                        app_name = wizard_state.store.choose_available_app_name(requested_name or default_name)
+                    else:
+                        app_name = requested_name
                     homepage = (
                         str(body.get("homepage_url", "")).strip()
                         or f"https://github.com/{owner}"

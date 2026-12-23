@@ -353,6 +353,52 @@ class TestWizardUninstallEndpoints(unittest.TestCase):
         self.assertIn("pane-uninstall", html)
         self.assertNotIn("wasla-demo", html)
         self.assertNotIn("qbizns", html)
+        self.assertIn("Open All Cleanup Tabs", html)
+        self.assertIn("copyAppSlug", html)
+
+    def test_retired_app_names_and_secret_delete_and_pat_link_hidden(self) -> None:
+        from dark_factory.secrets_helper import delete_repo_secret
+
+        # delete_repo_secret idempotent on 404 & missing gh
+        with mock.patch("dark_factory.secrets_helper.shutil.which", return_value=None):
+            ok_no_gh, _ = delete_repo_secret(repo="acme/api", name="HOLDOUT_TOKEN")
+            self.assertFalse(ok_no_gh)
+        with mock.patch("dark_factory.secrets_helper.shutil.which", return_value="/usr/bin/gh"), \
+             mock.patch(
+                 "dark_factory.secrets_helper.subprocess.run",
+                 return_value=mock.Mock(returncode=1, stdout="", stderr="HTTP 404: Not Found"),
+             ):
+            ok_404, msg_404 = delete_repo_secret(repo="acme/api", name="HOLDOUT_TOKEN")
+            self.assertTrue(ok_404)
+            self.assertIn("already absent", msg_404)
+
+        # Retired app name collision avoidance
+        self.assertEqual(self.store.choose_available_app_name("acme-df-admin"), "acme-df-admin")
+        self.store.record_retired_app_names(["acme-df-admin"])
+        self.assertEqual(self.store.choose_available_app_name("acme-df-admin"), "acme-df-admin-2")
+        self.store.record_retired_app_names(["acme-df-admin-2"])
+        self.assertEqual(self.store.choose_available_app_name("acme-df-admin"), "acme-df-admin-3")
+
+        # Hide PAT revocation link when no holdout/secrets were configured
+        no_pat_prof = CompanyProfile(
+            slug="clean-org",
+            owner="CleanOrg",
+            account_type="organization",
+            app_id=10,
+            app_slug="clean-org-df-coder",
+            installation_id=100,
+            admin_app_id=20,
+            admin_app_slug="clean-org-df-admin",
+            admin_installation_id=200,
+            central_gate_repo="CleanOrg/platform-gates",
+            repositories=["CleanOrg/docs"],
+        )
+        self.store.save_profile(no_pat_prof)
+        prev = build_uninstall_preview(store=self.store, slug="clean-org", mode="full")
+        labels = [lk["label"] for lk in prev["manual_followup_links"]]
+        self.assertEqual(len(labels), 2)
+        self.assertFalse(any("PAT" in lb for lb in labels))
+        self.assertTrue(all(lk.get("copy_text") for lk in prev["manual_followup_links"]))
 
 
 if __name__ == "__main__":
