@@ -424,5 +424,120 @@ class TestPolyglotSupport(unittest.TestCase):
                 self.assertEqual(detect_repo_stack("acme/repo", "tok"), expected)
 
 
+class TestMultiProviderDeploy(unittest.TestCase):
+    def test_legacy_coolify_url_auto_migrates(self) -> None:
+        bp = OrgBlueprint.from_dict({"org_name": "acme", "coolify_url": "https://coolify.acme.io"})
+        bp.validate()
+        self.assertEqual(bp.deploy_provider, "coolify")
+        self.assertEqual(bp.deploy_endpoint, "https://coolify.acme.io")
+        self.assertEqual(bp.coolify_url, "https://coolify.acme.io")
+        self.assertTrue(bp.needs_secrets_step())
+
+    def test_validation_rules_for_deploy_fields(self) -> None:
+        bad_provider = OrgBlueprint(org_name="acme", deploy_provider="invalid-cloud")
+        with self.assertRaises(ValueError):
+            bad_provider.validate()
+
+        bad_health = OrgBlueprint(org_name="acme", deploy_provider="aws", deploy_health_url="ftp://bad")
+        with self.assertRaises(ValueError):
+            bad_health.validate()
+
+        # ssh-docker allows bare hostname without http:// scheme
+        vps = OrgBlueprint(
+            org_name="acme",
+            deploy_provider="ssh-docker",
+            deploy_endpoint="hetzner-01.acme.io",
+            deploy_health_url="https://api.acme.io/health",
+        )
+        vps.validate()
+        self.assertTrue(vps.needs_secrets_step())
+
+    def test_per_repo_override_and_all_provider_deploy_workflows(self) -> None:
+        from dark_factory.config import DEPLOY_PROVIDER_CATALOG, VALID_DEPLOY_PROVIDERS
+
+        sha = "c" * 40
+        bp = OrgBlueprint(
+            org_name="acme",
+            deploy_provider="ssh-docker",
+            deploy_endpoint="vps.acme.io",
+            starter_repos=[
+                StarterRepoSpec(name="api", tier="2", visibility="public", deploy_provider="inherit"),
+                StarterRepoSpec(name="web", tier="3", visibility="public", deploy_provider="cloudflare"),
+                StarterRepoSpec(name="lib", tier="3", visibility="public", deploy_provider="none"),
+            ],
+        )
+        self.assertEqual(bp.effective_deploy_provider(bp.starter_repos[0]), "ssh-docker")
+        self.assertEqual(bp.effective_deploy_provider(bp.starter_repos[1]), "cloudflare")
+        self.assertEqual(bp.effective_deploy_provider(bp.starter_repos[2]), "none")
+
+        for provider in VALID_DEPLOY_PROVIDERS:
+            spec = StarterRepoSpec(name="svc", tier="2", visibility="public", deploy_provider=provider)
+            files = render_starter_app_files(
+                org="acme",
+                spec=spec,
+                codeowners=["@alice", "@bob"],
+                central_gate_repo="acme/platform-gates",
+                central_gate_ref=sha,
+                deploy_provider=provider,
+                deploy_environment="production",
+                deploy_endpoint="app.acme.io" if provider == "ssh-docker" else "https://hook.acme.io",
+                deploy_region="eu-central-1",
+                deploy_health_url="https://app.acme.io/health",
+            )
+            if provider == "none":
+                self.assertNotIn(".github/workflows/deploy.yml", files)
+                continue
+            self.assertIn(".github/workflows/deploy.yml", files, f"Missing deploy.yml for {provider}")
+            wf = files[".github/workflows/deploy.yml"]
+            self.assertIn(f"deploy-gate.yml@{sha}", wf)
+            self.assertIn(f"provider: {provider}", wf)
+            self.assertNotIn("secrets: inherit", wf)
+            for sec in DEPLOY_PROVIDER_CATALOG[provider]["secrets"]:
+                self.assertIn(sec["name"], wf, f"{provider} deploy.yml missing secret {sec['name']}")
+            if provider == "cloudflare":
+                self.assertIn("build_image: false", wf)
+
+    def test_push_repo_variable_supports_env_name(self) -> None:
+        with mock.patch("dark_factory.secrets_helper.shutil.which", return_value="/usr/bin/gh"), \
+             mock.patch(
+                 "dark_factory.secrets_helper.subprocess.run",
+                 return_value=mock.Mock(returncode=0, stdout="", stderr=""),
+             ) as run_mock:
+            ok, msg = push_repo_variable(
+                repo="acme/api",
+                name="DEPLOY_HOST",
+                value="hetzner.acme.io",
+                env_name="production",
+            )
+            self.assertTrue(ok)
+            self.assertIn("env: production", msg)
+            cmd = run_mock.call_args[0][0]
+            self.assertIn("--env", cmd)
+            self.assertIn("production", cmd)
+
+    def test_wizard_state_exposes_deploy_provider_catalog(self) -> None:
+        import urllib.request
+        from dark_factory.config import ConfigStore, VALID_DEPLOY_PROVIDERS
+        from dark_factory.wizard import create_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(root=Path(tmp))
+            server, _state = create_server(store, port=0)
+            port = server.server_address[1]
+            import threading
+
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                providers = payload.get("deploy_providers") or {}
+                for pk in VALID_DEPLOY_PROVIDERS:
+                    self.assertIn(pk, providers)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

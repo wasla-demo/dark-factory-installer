@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import CompanyProfile, OrgBlueprint, StarterRepoSpec
+from .config import DEPLOY_PROVIDER_CATALOG, CompanyProfile, OrgBlueprint, StarterRepoSpec
 from .github_app import FORBIDDEN_PERMISSIONS, GITHUB_API_BASE, GitHubAPIError, github_request
 from .onboard import build_scaffold_files
 from .provision import provision_repository
@@ -167,6 +167,75 @@ def _render_quality_caller(*, central_gate_repo: str, central_gate_ref: str, sta
     )
 
 
+def _render_deploy_caller(
+    *,
+    central_gate_repo: str,
+    central_gate_ref: str,
+    provider: str,
+    environment: str = "production",
+    endpoint: str | None = None,
+    region: str | None = None,
+    health_url: str | None = None,
+) -> str:
+    """Render a SHA-pinned provider-agnostic `.github/workflows/deploy.yml` caller workflow."""
+    meta = DEPLOY_PROVIDER_CATALOG.get(provider)
+    if not meta or provider == "none":
+        return ""
+    uses_container = bool(meta.get("uses_container", True))
+
+    perm_lines = ["  contents: read"]
+    if uses_container:
+        perm_lines.extend(["  packages: write", "  id-token: write", "  attestations: write"])
+    elif provider in ("aws", "gcp"):
+        perm_lines.append("  id-token: write")
+
+    with_lines = [
+        f"      provider: {provider}",
+        f"      environment: {environment or 'production'}",
+    ]
+    if not uses_container:
+        with_lines.append("      build_image: false")
+    if provider == "ssh-docker":
+        host = (endpoint or "").strip() or "app.example.com"
+        with_lines.append(f"      deploy_host: {host}")
+    elif provider == "aws":
+        with_lines.append(f"      aws_region: {(region or '').strip() or 'us-east-1'}")
+    elif provider == "gcp":
+        with_lines.append(f"      gcp_region: {(region or '').strip() or 'us-central1'}")
+        if endpoint and endpoint.strip():
+            with_lines.append(f"      gcp_service_name: {endpoint.strip()}")
+    elif provider == "kubernetes":
+        with_lines.append(f"      k8s_namespace: {(region or '').strip() or 'default'}")
+    elif provider == "cloudflare":
+        with_lines.append("      cloudflare_command: npx --yes wrangler deploy")
+    if health_url and health_url.strip():
+        with_lines.append(f"      health_url: {health_url.strip()}")
+
+    secret_names = [s["name"] for s in meta.get("secrets") or []]
+    secret_names.append("ALERT_WEBHOOK_URL")
+    secret_lines = [f"      {name}: ${{{{ secrets.{name} }}}}" for name in secret_names]
+
+    return (
+        "name: deploy\n\n"
+        f"# Provider-agnostic post-merge delivery ({provider}) pinned to {central_gate_repo}.\n"
+        "# Passes only provider-specific secrets explicitly (never inherits all secrets).\n"
+        "on:\n"
+        "  push:\n"
+        "    branches: [main]\n"
+        "  workflow_dispatch:\n\n"
+        "permissions:\n"
+        + "\n".join(perm_lines)
+        + "\n\njobs:\n"
+        "  deploy:\n"
+        f"    uses: {central_gate_repo}/.github/workflows/deploy-gate.yml@{central_gate_ref}\n"
+        "    with:\n"
+        + "\n".join(with_lines)
+        + "\n    secrets:\n"
+        + "\n".join(secret_lines)
+        + "\n"
+    )
+
+
 def render_starter_app_files(
     *,
     org: str,
@@ -174,6 +243,11 @@ def render_starter_app_files(
     codeowners: list[str],
     central_gate_repo: str,
     central_gate_ref: str,
+    deploy_provider: str = "none",
+    deploy_environment: str = "production",
+    deploy_endpoint: str | None = None,
+    deploy_region: str | None = None,
+    deploy_health_url: str | None = None,
 ) -> dict[str, str]:
     """Render Dark Factory control-plane scaffold plus polyglot starter template files."""
     full_repo = f"{org}/{spec.name}"
@@ -417,6 +491,19 @@ def render_starter_app_files(
             "README.md",
             f"# {spec.name}\n\nHardened repository protected by Dark Factory Tier {spec.tier} (`{central_gate_repo}`).\n",
         )
+    if deploy_provider and deploy_provider != "none":
+        deploy_yaml = _render_deploy_caller(
+            central_gate_repo=central_gate_repo,
+            central_gate_ref=central_gate_ref,
+            provider=deploy_provider,
+            environment=deploy_environment,
+            endpoint=deploy_endpoint,
+            region=deploy_region,
+            health_url=deploy_health_url,
+        )
+        if deploy_yaml:
+            files[".github/workflows/deploy.yml"] = deploy_yaml
+
     return files
 
 
@@ -731,12 +818,18 @@ def bootstrap_starter_repo(
         api_base=api_base,
     )
     branch = str(repo_data.get("default_branch") or blueprint.default_branch or "main")
+    effective_provider = blueprint.effective_deploy_provider(spec)
     files = render_starter_app_files(
         org=org,
         spec=spec,
         codeowners=blueprint.codeowners,
         central_gate_repo=central_full,
         central_gate_ref=central_gate_ref,
+        deploy_provider=effective_provider,
+        deploy_environment=blueprint.deploy_environment,
+        deploy_endpoint=blueprint.deploy_endpoint,
+        deploy_region=blueprint.deploy_region,
+        deploy_health_url=blueprint.deploy_health_url,
     )
     commit_sha, committed = commit_files_atomic(
         repo=full_repo,

@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
+    DEPLOY_PROVIDER_CATALOG,
     CompanyProfile,
     ConfigStore,
     OrgBlueprint,
@@ -329,6 +330,7 @@ def make_handler(wizard_state: WizardState):
                     {
                         "companies": wizard_state.serialize_companies(),
                         "tiers": TIERS,
+                        "deploy_providers": DEPLOY_PROVIDER_CATALOG,
                         "config_root": str(wizard_state.store.root),
                     }
                 )
@@ -609,7 +611,9 @@ def make_handler(wizard_state: WizardState):
                     value = str(body.get("value", ""))
                     env_name = str(body.get("env_name", "")).strip() or None
                     if kind == "variable":
-                        ok, detail = push_repo_variable(repo=repo, name=name, value=value)
+                        ok, detail = push_repo_variable(
+                            repo=repo, name=name, value=value, env_name=env_name
+                        )
                     else:
                         ok, detail = push_repo_secret(
                             repo=repo, name=name, value=value, env_name=env_name

@@ -35,6 +35,177 @@ VALID_TEMPLATES = (
     "static-site-tier3",
 )
 VALID_STACKS = ("auto", "rust", "node", "nextjs", "nestjs", "python", "custom")
+VALID_DEPLOY_PROVIDERS = (
+    "none",
+    "ssh-docker",
+    "aws",
+    "gcp",
+    "digitalocean",
+    "kubernetes",
+    "coolify",
+    "cloudflare",
+    "webhook",
+)
+VALID_REPO_DEPLOY_PROVIDERS = ("inherit",) + VALID_DEPLOY_PROVIDERS
+
+DEPLOY_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
+    "none": {
+        "label": "None (CI & Security Gates only)",
+        "group": "General",
+        "summary": "No deployment workflow generated. You can wire CD later anytime.",
+        "uses_container": False,
+        "endpoint_label": "",
+        "endpoint_placeholder": "",
+        "region_label": "",
+        "region_placeholder": "",
+        "secrets": [],
+        "variables": [],
+        "setup_hint": "",
+    },
+    "ssh-docker": {
+        "label": "VPS / Docker over SSH (Hetzner, Vultr, DO Droplet, EC2, any Linux server)",
+        "group": "Servers & VPS",
+        "summary": "Pulls the exact attested GHCR @sha256 digest over pinned SSH and runs docker compose up -d.",
+        "uses_container": True,
+        "endpoint_label": "VPS Host / Domain (optional)",
+        "endpoint_placeholder": "app.example.com",
+        "region_label": "",
+        "region_placeholder": "",
+        "secrets": [
+            {"name": "DEPLOY_SSH_KEY", "required": True, "description": "Dedicated ed25519 private SSH key for the deploy user.", "env_scoped": True},
+            {"name": "DEPLOY_SSH_KNOWN_HOSTS", "required": True, "description": "Pinned host key line (from ssh-keyscan -H <host>) to block MITM.", "env_scoped": True},
+        ],
+        "variables": [
+            {"name": "DEPLOY_HOST", "required": True, "description": "Server hostname or IP address.", "env_scoped": True, "default": ""},
+            {"name": "DEPLOY_USER", "required": False, "description": "SSH deploy username.", "env_scoped": True, "default": "deploy"},
+            {"name": "DEPLOY_APP_DIR", "required": False, "description": "Directory containing docker-compose.yml on the VPS.", "env_scoped": True, "default": "/srv/app"},
+        ],
+        "setup_hint": "Grab your server's pinned host key locally with: ssh-keyscan -H <host> — paste its output into DEPLOY_SSH_KNOWN_HOSTS.",
+    },
+    "aws": {
+        "label": "AWS (ECS / Fargate or App Runner via OIDC)",
+        "group": "Cloud Platforms",
+        "summary": "Keyless GitHub OIDC auth — deploys the attested @sha256 image digest to ECS or App Runner.",
+        "uses_container": True,
+        "endpoint_label": "ECS Cluster / App Runner ARN (optional)",
+        "endpoint_placeholder": "production-cluster",
+        "region_label": "AWS Region",
+        "region_placeholder": "us-east-1",
+        "secrets": [
+            {"name": "AWS_ROLE_ARN", "required": True, "description": "IAM Role ARN trusting token.actions.githubusercontent.com (zero static keys).", "env_scoped": True},
+        ],
+        "variables": [
+            {"name": "AWS_REGION", "required": False, "description": "AWS region (e.g. us-east-1, eu-central-1).", "env_scoped": True, "default": "us-east-1"},
+            {"name": "AWS_ECS_CLUSTER", "required": False, "description": "ECS cluster name (for ECS mode).", "env_scoped": True, "default": ""},
+            {"name": "AWS_ECS_SERVICE", "required": False, "description": "ECS service name (for ECS mode).", "env_scoped": True, "default": ""},
+        ],
+        "setup_hint": "Create an IAM OIDC provider for token.actions.githubusercontent.com scoped strictly to repo:<org>/<repo>:environment:production.",
+    },
+    "gcp": {
+        "label": "Google Cloud (Cloud Run via OIDC)",
+        "group": "Cloud Platforms",
+        "summary": "Keyless Workload Identity Federation — deploys the attested @sha256 image digest to Cloud Run.",
+        "uses_container": True,
+        "endpoint_label": "Cloud Run Service Name (optional)",
+        "endpoint_placeholder": "my-api",
+        "region_label": "GCP Region",
+        "region_placeholder": "us-central1",
+        "secrets": [
+            {"name": "GCP_WORKLOAD_IDENTITY_PROVIDER", "required": True, "description": "Full Workload Identity Pool Provider resource name.", "env_scoped": True},
+            {"name": "GCP_SERVICE_ACCOUNT", "required": True, "description": "Deployer GCP service account email.", "env_scoped": True},
+        ],
+        "variables": [
+            {"name": "GCP_REGION", "required": True, "description": "Cloud Run region (e.g. us-central1, europe-west1).", "env_scoped": True, "default": "us-central1"},
+            {"name": "GCP_SERVICE_NAME", "required": True, "description": "Cloud Run service name.", "env_scoped": True, "default": ""},
+        ],
+        "setup_hint": "Grant roles/run.admin and roles/iam.serviceAccountUser to the Workload Identity service account — zero JSON key files needed.",
+    },
+    "digitalocean": {
+        "label": "DigitalOcean (App Platform)",
+        "group": "Cloud Platforms",
+        "summary": "Triggers DigitalOcean App Platform deployments and waits for ACTIVE phase. (Use ssh-docker for DO Droplets.)",
+        "uses_container": True,
+        "endpoint_label": "App URL (optional)",
+        "endpoint_placeholder": "https://my-app.ondigitalocean.app",
+        "region_label": "Region (optional)",
+        "region_placeholder": "nyc",
+        "secrets": [
+            {"name": "DIGITALOCEAN_ACCESS_TOKEN", "required": True, "description": "DigitalOcean personal access token with App Platform write scope.", "env_scoped": True},
+            {"name": "DO_APP_ID", "required": True, "description": "DigitalOcean App Platform UUID.", "env_scoped": True},
+        ],
+        "variables": [],
+        "setup_hint": "For DigitalOcean Droplets (VMs), choose 'VPS / Docker over SSH' instead.",
+    },
+    "kubernetes": {
+        "label": "Kubernetes (EKS, GKE, DOKS, VKE, Hetzner k3s)",
+        "group": "Containers & Orchestration",
+        "summary": "Updates Deployment image to the exact attested @sha256 digest and waits for rollout status.",
+        "uses_container": True,
+        "endpoint_label": "Cluster / Deployment Hint (optional)",
+        "endpoint_placeholder": "prod-k3s / my-api",
+        "region_label": "Namespace (optional)",
+        "region_placeholder": "default",
+        "secrets": [
+            {"name": "KUBECONFIG_B64", "required": True, "description": "Base64-encoded least-privilege kubeconfig scoped to the target namespace.", "env_scoped": True},
+        ],
+        "variables": [
+            {"name": "K8S_NAMESPACE", "required": False, "description": "Kubernetes namespace.", "env_scoped": True, "default": "default"},
+            {"name": "K8S_DEPLOYMENT", "required": True, "description": "Kubernetes Deployment name.", "env_scoped": True, "default": ""},
+            {"name": "K8S_CONTAINER", "required": False, "description": "Container name inside the Deployment spec.", "env_scoped": True, "default": "app"},
+        ],
+        "setup_hint": "Encode your scoped kubeconfig locally with: base64 -i kubeconfig | tr -d '\\n'",
+    },
+    "coolify": {
+        "label": "Coolify (Self-Hosted PaaS)",
+        "group": "PaaS & Self-Hosted",
+        "summary": "Builds & attests container image digest, then triggers your Coolify server deployment API.",
+        "uses_container": True,
+        "endpoint_label": "Coolify URL",
+        "endpoint_placeholder": "https://coolify.example.com",
+        "region_label": "",
+        "region_placeholder": "",
+        "secrets": [
+            {"name": "COOLIFY_URL", "required": True, "description": "Base URL of your Coolify instance (https://...).", "env_scoped": True},
+            {"name": "COOLIFY_APP_UUID", "required": True, "description": "Target Coolify application UUID.", "env_scoped": True},
+            {"name": "COOLIFY_TOKEN", "required": True, "description": "Coolify API token with deploy permission.", "env_scoped": True},
+        ],
+        "variables": [],
+        "setup_hint": "Create a dedicated Coolify API token with minimal deploy permissions inside Coolify -> Keys & Tokens.",
+    },
+    "cloudflare": {
+        "label": "Cloudflare (Workers & Pages)",
+        "group": "Edge & Serverless",
+        "summary": "Deploys directly via Wrangler CLI without building a Docker image.",
+        "uses_container": False,
+        "endpoint_label": "Workers / Pages URL (optional)",
+        "endpoint_placeholder": "https://my-worker.workers.dev",
+        "region_label": "",
+        "region_placeholder": "",
+        "secrets": [
+            {"name": "CLOUDFLARE_API_TOKEN", "required": True, "description": "Scoped Cloudflare API token (Workers Scripts / Pages Edit).", "env_scoped": True},
+            {"name": "CLOUDFLARE_ACCOUNT_ID", "required": True, "description": "Cloudflare Account ID.", "env_scoped": True},
+        ],
+        "variables": [],
+        "setup_hint": "Create a custom API token in Cloudflare Dashboard scoped strictly to Workers/Pages Edit for your account.",
+    },
+    "webhook": {
+        "label": "Universal Webhook (Dokploy, Render, Railway, Fly.io, Vercel, Custom)",
+        "group": "PaaS & Self-Hosted",
+        "summary": "POSTs authenticated JSON ({ repository, sha, image_ref, image_digest }) to any deploy hook URL.",
+        "uses_container": True,
+        "endpoint_label": "Webhook URL (optional)",
+        "endpoint_placeholder": "https://deploy.example.com/hook",
+        "region_label": "",
+        "region_placeholder": "",
+        "secrets": [
+            {"name": "DEPLOY_WEBHOOK_URL", "required": True, "description": "Target HTTPS deploy hook URL.", "env_scoped": True},
+            {"name": "DEPLOY_WEBHOOK_TOKEN", "required": False, "description": "Optional Bearer token sent in Authorization header.", "env_scoped": True},
+        ],
+        "variables": [],
+        "setup_hint": "Works with Dokploy, Render Deploy Hooks, Railway, Portainer webhooks, or any custom receiver.",
+    },
+}
+
 DEFAULT_SEALED_ADMIN_ROOT = Path("/etc/dark-factory")
 
 
@@ -55,6 +226,7 @@ class StarterRepoSpec:
     create_holdout: bool = False
     template: str = "empty-hardened"
     stack: str = "auto"
+    deploy_provider: str = "inherit"
     description: str = ""
 
     def to_dict(self) -> dict[str, Any]:
@@ -79,6 +251,11 @@ class OrgBlueprint:
     central_gate_repo_name: str = "platform-gates"
     central_gate_visibility: str = "public"
     starter_repos: list[StarterRepoSpec] = field(default_factory=list)
+    deploy_provider: str = "none"
+    deploy_endpoint: str | None = None
+    deploy_environment: str = "production"
+    deploy_region: str | None = None
+    deploy_health_url: str | None = None
     coolify_url: str | None = None
     alert_webhook_configured: bool = False
     use_gh_secrets_helper: bool = False
@@ -129,6 +306,12 @@ class OrgBlueprint:
                 raise ValueError(
                     f"Invalid template {spec.template!r} for repo {spec.name!r}; expected {VALID_TEMPLATES}."
                 )
+            spec.deploy_provider = (spec.deploy_provider or "inherit").strip().lower()
+            if spec.deploy_provider not in VALID_REPO_DEPLOY_PROVIDERS:
+                raise ValueError(
+                    f"Invalid deploy_provider {spec.deploy_provider!r} for repo {spec.name!r}; "
+                    f"expected {VALID_REPO_DEPLOY_PROVIDERS}."
+                )
             lowered = spec.name.lower()
             if lowered in seen_names:
                 raise ValueError(f"Duplicate repository name in blueprint: {spec.name!r}")
@@ -144,17 +327,53 @@ class OrgBlueprint:
                     "Set visibility to Public or upgrade to GitHub Team."
                 )
 
+        # Backward compatibility: auto-migrate legacy coolify_url blueprints cleanly.
+        self.deploy_provider = (self.deploy_provider or "none").strip().lower()
+        if self.deploy_provider == "none" and self.coolify_url:
+            self.deploy_provider = "coolify"
+            if not self.deploy_endpoint:
+                self.deploy_endpoint = self.coolify_url
+        if self.deploy_provider not in VALID_DEPLOY_PROVIDERS:
+            raise ValueError(
+                f"Invalid deploy_provider {self.deploy_provider!r}; expected {VALID_DEPLOY_PROVIDERS}."
+            )
+        self.deploy_environment = (self.deploy_environment or "production").strip() or "production"
+        self.deploy_endpoint = (self.deploy_endpoint or "").strip() or None
+        self.deploy_region = (self.deploy_region or "").strip() or None
+        self.deploy_health_url = (self.deploy_health_url or "").strip() or None
+
+        if self.deploy_endpoint and self.deploy_provider in ("coolify", "webhook"):
+            if not (self.deploy_endpoint.startswith("http://") or self.deploy_endpoint.startswith("https://")):
+                raise ValueError(f"deploy_endpoint for {self.deploy_provider!r} must start with http:// or https://")
+        if self.deploy_health_url and not (
+            self.deploy_health_url.startswith("http://") or self.deploy_health_url.startswith("https://")
+        ):
+            raise ValueError("deploy_health_url must start with http:// or https://")
+
         if self.coolify_url:
             cleaned_url = self.coolify_url.strip()
             if cleaned_url and not (cleaned_url.startswith("http://") or cleaned_url.startswith("https://")):
                 raise ValueError("coolify_url must start with http:// or https://")
             self.coolify_url = cleaned_url or None
+        elif self.deploy_provider == "coolify" and self.deploy_endpoint:
+            self.coolify_url = self.deploy_endpoint
         else:
             self.coolify_url = None
+        if self.deploy_provider == "coolify" and self.deploy_endpoint:
+            self.coolify_url = self.deploy_endpoint
         return warnings
 
+    def effective_deploy_provider(self, spec: StarterRepoSpec) -> str:
+        chosen = (spec.deploy_provider or "inherit").strip().lower()
+        return self.deploy_provider if chosen == "inherit" else chosen
+
     def needs_secrets_step(self) -> bool:
-        return bool(self.coolify_url or any(s.create_holdout for s in self.starter_repos))
+        if self.deploy_provider != "none" or self.coolify_url:
+            return True
+        return any(
+            s.create_holdout or self.effective_deploy_provider(s) != "none"
+            for s in self.starter_repos
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -168,6 +387,11 @@ class OrgBlueprint:
             "central_gate_repo_name": self.central_gate_repo_name,
             "central_gate_visibility": self.central_gate_visibility,
             "starter_repos": [s.to_dict() for s in self.starter_repos],
+            "deploy_provider": self.deploy_provider,
+            "deploy_endpoint": self.deploy_endpoint,
+            "deploy_environment": self.deploy_environment,
+            "deploy_region": self.deploy_region,
+            "deploy_health_url": self.deploy_health_url,
             "coolify_url": self.coolify_url,
             "alert_webhook_configured": bool(self.alert_webhook_configured),
             "use_gh_secrets_helper": bool(self.use_gh_secrets_helper),
