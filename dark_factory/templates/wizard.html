@@ -1562,18 +1562,6 @@ function renderContext() {
   const bCNext = document.getElementById('btnCoderNext');
 
   const allowList = [];
-  if (bp.central_gate_visibility === 'private') {
-    const gateRepoFull = `${ACTIVE.owner}/${bp.central_gate_repo_name || 'platform-gates'}`;
-    const targetRepos = allowList.length ? allowList : [`${ACTIVE.owner}/<your-app>`];
-    targetRepos.forEach(full => {
-      rowsHtml.push(makeFillRow(
-        'info',
-        `GATES_READ_TOKEN → ${full}`,
-        `Required because ${gateRepoFull} is private: 90-day Fine-Grained PAT (Contents: Read-only on ${gateRepoFull} ONLY) so security-gate & pr-governance can check out engine scripts.`,
-        full, 'GATES_READ_TOKEN', 'secret', '', 'Required Secret'
-      ));
-    });
-  }
   if (bp.enable_showcase_repo) {
     allowList.push(`${ACTIVE.owner}/${bp.showcase_repo_name || 'df-role-model-demo'}`);
   }
