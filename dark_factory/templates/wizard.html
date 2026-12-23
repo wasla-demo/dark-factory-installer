@@ -165,6 +165,15 @@
     margin-top: 10px; padding: 10px 12px; border-radius: 8px; font-size: 12.5px;
     background: rgba(245,158,11,.10); border: 1px solid rgba(245,158,11,.35); color: #fde68a;
   }
+  .reviewer-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; align-items: center; }
+  button.chip {
+    padding: 3px 9px; font-size: 11.5px; font-weight: 600; border-radius: 999px;
+    background: rgba(56,189,248,.10); border: 1px solid rgba(56,189,248,.32); color: #bae6fd;
+  }
+  button.chip:hover { background: rgba(56,189,248,.20); }
+  button.chip.active {
+    background: rgba(34,197,94,.18); border-color: rgba(34,197,94,.5); color: #86efac;
+  }
   .scope-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }
   .scope-box { padding: 12px; border-radius: 9px; border: 1px solid var(--line); background: #0d1629; }
   .scope-box.allow { border-color: rgba(34,197,94,.4); }
@@ -279,11 +288,11 @@
           </div>
           <div>
             <label for="bOrg">GitHub Organization / Account Name</label>
-            <input id="bOrg" placeholder="acme-corp" oninput="syncSlugFromOrg()" />
+            <input id="bOrg" placeholder="acme-corp" oninput="syncSlugFromOrg()" onblur="autoDetectReviewers(false)" />
           </div>
           <div>
             <label for="bAccountType">Account Type</label>
-            <select id="bAccountType" onchange="updateBlueprintWarnings()">
+            <select id="bAccountType" onchange="updateBlueprintWarnings();autoDetectReviewers(false);">
               <option value="organization" selected>GitHub Organization (recommended)</option>
               <option value="personal">Personal GitHub Account</option>
             </select>
@@ -297,7 +306,11 @@
           </div>
           <div>
             <label for="bOwners">CODEOWNERS Handles (space or comma separated)</label>
-            <input id="bOwners" placeholder="@founder @lead-reviewer" oninput="updateBlueprintWarnings()" />
+            <div style="display:flex;gap:6px;align-items:center;">
+              <input id="bOwners" placeholder="@founder @personal-account" oninput="updateBlueprintWarnings();renderReviewerChips();" style="flex:1;" />
+              <button type="button" class="secondary sm" onclick="autoDetectReviewers(true)" title="Auto-fill org members, teams, and your signed-in GitHub accounts">Auto-Fill ↻</button>
+            </div>
+            <div id="reviewerChips" class="reviewer-chips"></div>
           </div>
           <div>
             <label for="bApprovals">Required Approving Reviews on <code>main</code></label>
@@ -978,6 +991,7 @@ function startNewOrg() {
   updateBlueprintWarnings();
   renderContext();
   goStep('blueprint');
+  autoDetectReviewers(false);
 }
 
 function selectCompany(slug) {
@@ -1022,6 +1036,82 @@ function selectCompany(slug) {
   renderStarterRows();
   updateBlueprintWarnings();
   renderContext();
+  window._REVIEWER_DISCOVERY = null;
+  renderReviewerChips();
+}
+
+function _parseOwnerHandles() {
+  const raw = document.getElementById('bOwners').value.trim();
+  if (!raw) return [];
+  return raw.replace(/,/g, ' ').split(/\s+/).filter(Boolean).map(h => h.startsWith('@') ? h : '@' + h);
+}
+
+function toggleOwnerHandle(handle) {
+  const normalized = handle.startsWith('@') ? handle : '@' + handle;
+  const current = _parseOwnerHandles();
+  const idx = current.findIndex(h => h.toLowerCase() === normalized.toLowerCase());
+  if (idx >= 0) current.splice(idx, 1);
+  else current.push(normalized);
+  document.getElementById('bOwners').value = current.join(' ');
+  updateBlueprintWarnings();
+  renderReviewerChips();
+}
+
+function renderReviewerChips() {
+  const el = document.getElementById('reviewerChips');
+  if (!el) return;
+  const data = window._REVIEWER_DISCOVERY;
+  if (!data) { el.innerHTML = ''; return; }
+  const currentLower = new Set(_parseOwnerHandles().map(h => h.toLowerCase()));
+  const memberSet = new Set((data.members || []).map(h => h.toLowerCase()));
+  const parts = [];
+
+  (data.members || []).forEach(h => {
+    const active = currentLower.has(h.toLowerCase());
+    parts.push(`<button type="button" class="chip ${active ? 'active' : ''}" data-handle="${esc(h)}" onclick="toggleOwnerHandle(this.dataset.handle)">${active ? '✓ ' : '+ '}${esc(h)} <span style="opacity:.7;">(member)</span></button>`);
+  });
+  (data.teams || []).forEach(h => {
+    const active = currentLower.has(h.toLowerCase());
+    parts.push(`<button type="button" class="chip ${active ? 'active' : ''}" data-handle="${esc(h)}" onclick="toggleOwnerHandle(this.dataset.handle)">${active ? '✓ ' : '+ '}${esc(h)} <span style="opacity:.7;">(team)</span></button>`);
+  });
+  (data.local_accounts || []).forEach(h => {
+    if (memberSet.has(h.toLowerCase())) return;
+    const active = currentLower.has(h.toLowerCase());
+    parts.push(`<button type="button" class="chip ${active ? 'active' : ''}" data-handle="${esc(h)}" onclick="toggleOwnerHandle(this.dataset.handle)">${active ? '✓ ' : '+ '}${esc(h)} <span style="opacity:.7;">(your gh)</span></button>`);
+  });
+  if (data.account_type === 'organization' && data.invite_url && (data.members || []).length < 2) {
+    parts.push(`<a class="link-btn" style="padding:2px 8px;font-size:11px;" href="${esc(data.invite_url)}" target="_blank" rel="noopener">Invite 2nd reviewer ↗</a>`);
+  }
+  if (!parts.length && data.detail) {
+    el.innerHTML = `<span class="tiny">${esc(data.detail)}</span>`;
+    return;
+  }
+  el.innerHTML = parts.join('') + (data.detail ? `<span class="tiny" style="width:100%;margin-top:2px;">${esc(data.detail)}</span>` : '');
+}
+
+async function autoDetectReviewers(forceFill = false) {
+  const org = document.getElementById('bOrg').value.trim();
+  const acctType = document.getElementById('bAccountType').value || 'organization';
+  const el = document.getElementById('reviewerChips');
+  if (forceFill && el) el.innerHTML = '<span class="tiny">Checking GitHub via gh CLI…</span>';
+  try {
+    const res = await fetch(`/api/github/reviewers?org=${encodeURIComponent(org)}&account_type=${encodeURIComponent(acctType)}`);
+    const data = await res.json();
+    if (!res.ok) {
+      if (forceFill) showBanner(data.error || 'Could not auto-fill reviewers.', 'warn');
+      return;
+    }
+    window._REVIEWER_DISCOVERY = data;
+    const ownersInput = document.getElementById('bOwners');
+    if ((forceFill || !ownersInput.value.trim()) && (data.suggested || []).length) {
+      ownersInput.value = data.suggested.join(' ');
+      updateBlueprintWarnings();
+      if (forceFill) showBanner(`Auto-filled CODEOWNERS: ${data.suggested.join(' ')}`, 'ok');
+    }
+    renderReviewerChips();
+  } catch (err) {
+    if (forceFill) showBanner('Could not query reviewers: ' + err.message, 'warn');
+  }
 }
 
 function renderContext() {

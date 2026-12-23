@@ -42,7 +42,7 @@ from .onboard import TIERS, audit_repository, build_scaffold_files, write_scaffo
 from .org_bootstrap import bootstrap_organization, verify_coder_scope
 from .proof import run_security_proof
 from .provision import provision_repository, resolve_central_gate_sha
-from .secrets_helper import check_gh_auth, push_repo_secret, push_repo_variable
+from .secrets_helper import check_gh_auth, discover_org_reviewers, push_repo_secret, push_repo_variable
 from .uninstall import build_uninstall_preview, execute_uninstall, verify_clean_uninstall
 
 TEMPLATE_PATH = Path(__file__).parent / "templates" / "wizard.html"
@@ -350,6 +350,15 @@ def make_handler(wizard_state: WizardState):
 
             if parsed.path == "/api/secrets/status":
                 self._send_json(check_gh_auth())
+                return
+
+            if parsed.path == "/api/github/reviewers":
+                org = (qs.get("org") or [""])[0]
+                acct_type = (qs.get("account_type") or ["organization"])[0]
+                try:
+                    self._send_json(discover_org_reviewers(org, account_type=acct_type))
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
                 return
 
             if parsed.path == "/callback/manifest":

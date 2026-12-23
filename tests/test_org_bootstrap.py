@@ -539,5 +539,85 @@ class TestMultiProviderDeploy(unittest.TestCase):
                 server.server_close()
 
 
+class TestReviewerAutoDiscovery(unittest.TestCase):
+    def test_discover_org_reviewers_returns_members_teams_and_local_accounts(self) -> None:
+        from dark_factory.secrets_helper import discover_org_reviewers
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:3] == ["gh", "auth", "status"]:
+                return mock.Mock(returncode=0, stdout="Logged in to github.com account alice\nLogged in to github.com account bob-personal\n", stderr="")
+            if cmd[:3] == ["gh", "api", "orgs/acme/members"]:
+                return mock.Mock(returncode=0, stdout="alice\ncarol\n", stderr="")
+            if cmd[:3] == ["gh", "api", "orgs/acme/teams"]:
+                return mock.Mock(returncode=0, stdout="reviewers\n", stderr="")
+            if cmd[:3] == ["gh", "auth", "token"]:
+                return mock.Mock(returncode=0, stdout="tok-placeholder\n", stderr="")
+            return mock.Mock(returncode=1, stdout="", stderr="")
+
+        with mock.patch("dark_factory.secrets_helper.shutil.which", return_value="/usr/bin/gh"), \
+             mock.patch("dark_factory.secrets_helper.subprocess.run", side_effect=fake_run):
+            res = discover_org_reviewers("acme", account_type="organization")
+
+        self.assertTrue(res["gh_authenticated"])
+        self.assertEqual(res["members"], ["@alice", "@carol"])
+        self.assertEqual(res["teams"], ["@acme/reviewers"])
+        self.assertEqual(res["local_accounts"], ["@alice", "@bob-personal"])
+        self.assertEqual(res["suggested"], ["@alice", "@carol"])
+        self.assertEqual(res["invite_url"], "https://github.com/orgs/acme/people")
+
+    def test_discover_org_reviewers_rejects_invalid_org_name(self) -> None:
+        from dark_factory.secrets_helper import discover_org_reviewers
+
+        for bad in ("../evil", "org name", "acme/repo", "-flag"):
+            with self.assertRaises(ValueError):
+                discover_org_reviewers(bad)
+
+    def test_discover_org_reviewers_graceful_when_gh_missing(self) -> None:
+        from dark_factory.secrets_helper import discover_org_reviewers
+
+        with mock.patch("dark_factory.secrets_helper.shutil.which", return_value=None):
+            res = discover_org_reviewers("acme", account_type="organization")
+        self.assertFalse(res["gh_authenticated"])
+        self.assertEqual(res["members"], [])
+        self.assertEqual(res["suggested"], [])
+        self.assertEqual(res["invite_url"], "https://github.com/orgs/acme/people")
+
+    def test_wizard_github_reviewers_endpoint(self) -> None:
+        import threading
+        import urllib.request
+        from dark_factory.config import ConfigStore
+        from dark_factory.wizard import create_server
+
+        fake_payload = {
+            "org": "acme",
+            "account_type": "organization",
+            "gh_authenticated": True,
+            "members": ["@alice"],
+            "teams": [],
+            "local_accounts": ["@alice", "@alice-personal"],
+            "suggested": ["@alice"],
+            "invite_url": "https://github.com/orgs/acme/people",
+            "detail": "Found 1 member(s) in acme.",
+        }
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch("dark_factory.wizard.discover_org_reviewers", return_value=fake_payload):
+            store = ConfigStore(root=Path(tmp))
+            server, _state = create_server(store, port=0)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/github/reviewers?org=acme&account_type=organization",
+                    timeout=5,
+                ) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(payload["members"], ["@alice"])
+                self.assertIn("@alice-personal", payload["local_accounts"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()
