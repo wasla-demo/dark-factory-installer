@@ -72,13 +72,13 @@ DEPLOY_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "region_label": "",
         "region_placeholder": "",
         "secrets": [
-            {"name": "DEPLOY_SSH_KEY", "required": True, "description": "Dedicated ed25519 private SSH key for the deploy user.", "env_scoped": True},
-            {"name": "DEPLOY_SSH_KNOWN_HOSTS", "required": True, "description": "Pinned host key line (from ssh-keyscan -H <host>) to block MITM.", "env_scoped": True},
+            {"name": "DEPLOY_SSH_KEY", "required": True, "description": "Dedicated ed25519 private SSH key for the deploy user.", "env_scoped": False},
+            {"name": "DEPLOY_SSH_KNOWN_HOSTS", "required": True, "description": "Pinned host key line (from ssh-keyscan -H <host>) to block MITM.", "env_scoped": False},
         ],
         "variables": [
-            {"name": "DEPLOY_HOST", "required": True, "description": "Server hostname or IP address.", "env_scoped": True, "default": ""},
-            {"name": "DEPLOY_USER", "required": False, "description": "SSH deploy username.", "env_scoped": True, "default": "deploy"},
-            {"name": "DEPLOY_APP_DIR", "required": False, "description": "Directory containing docker-compose.yml on the VPS.", "env_scoped": True, "default": "/srv/app"},
+            {"name": "DEPLOY_HOST", "required": True, "description": "Server hostname or IP address.", "env_scoped": False, "default": ""},
+            {"name": "DEPLOY_USER", "required": False, "description": "SSH deploy username.", "env_scoped": False, "default": "deploy"},
+            {"name": "DEPLOY_APP_DIR", "required": False, "description": "Directory containing docker-compose.yml on the VPS.", "env_scoped": False, "default": "/srv/app"},
         ],
         "setup_hint": "Grab your server's pinned host key locally with: ssh-keyscan -H <host> — paste its output into DEPLOY_SSH_KNOWN_HOSTS.",
     },
@@ -92,12 +92,12 @@ DEPLOY_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "region_label": "AWS Region",
         "region_placeholder": "us-east-1",
         "secrets": [
-            {"name": "AWS_ROLE_ARN", "required": True, "description": "IAM Role ARN trusting token.actions.githubusercontent.com (zero static keys).", "env_scoped": True},
+            {"name": "AWS_ROLE_ARN", "required": True, "description": "IAM Role ARN trusting token.actions.githubusercontent.com (zero static keys).", "env_scoped": False},
         ],
         "variables": [
-            {"name": "AWS_REGION", "required": False, "description": "AWS region (e.g. us-east-1, eu-central-1).", "env_scoped": True, "default": "us-east-1"},
-            {"name": "AWS_ECS_CLUSTER", "required": False, "description": "ECS cluster name (for ECS mode).", "env_scoped": True, "default": ""},
-            {"name": "AWS_ECS_SERVICE", "required": False, "description": "ECS service name (for ECS mode).", "env_scoped": True, "default": ""},
+            {"name": "AWS_REGION", "required": False, "description": "AWS region (e.g. us-east-1, eu-central-1).", "env_scoped": False, "default": "us-east-1"},
+            {"name": "AWS_ECS_CLUSTER", "required": False, "description": "ECS cluster name (for ECS mode).", "env_scoped": False, "default": ""},
+            {"name": "AWS_ECS_SERVICE", "required": False, "description": "ECS service name (for ECS mode).", "env_scoped": False, "default": ""},
         ],
         "setup_hint": "Create an IAM OIDC provider for token.actions.githubusercontent.com scoped strictly to repo:<org>/<repo>:environment:production.",
     },
@@ -111,12 +111,12 @@ DEPLOY_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "region_label": "GCP Region",
         "region_placeholder": "us-central1",
         "secrets": [
-            {"name": "GCP_WORKLOAD_IDENTITY_PROVIDER", "required": True, "description": "Full Workload Identity Pool Provider resource name.", "env_scoped": True},
-            {"name": "GCP_SERVICE_ACCOUNT", "required": True, "description": "Deployer GCP service account email.", "env_scoped": True},
+            {"name": "GCP_WORKLOAD_IDENTITY_PROVIDER", "required": True, "description": "Full Workload Identity Pool Provider resource name.", "env_scoped": False},
+            {"name": "GCP_SERVICE_ACCOUNT", "required": True, "description": "Deployer GCP service account email.", "env_scoped": False},
         ],
         "variables": [
-            {"name": "GCP_REGION", "required": True, "description": "Cloud Run region (e.g. us-central1, europe-west1).", "env_scoped": True, "default": "us-central1"},
-            {"name": "GCP_SERVICE_NAME", "required": True, "description": "Cloud Run service name.", "env_scoped": True, "default": ""},
+            {"name": "GCP_REGION", "required": True, "description": "Cloud Run region (e.g. us-central1, europe-west1).", "env_scoped": False, "default": "us-central1"},
+            {"name": "GCP_SERVICE_NAME", "required": True, "description": "Cloud Run service name.", "env_scoped": False, "default": ""},
         ],
         "setup_hint": "Grant roles/run.admin and roles/iam.serviceAccountUser to the Workload Identity service account — zero JSON key files needed.",
     },
@@ -130,8 +130,8 @@ DEPLOY_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "region_label": "Region (optional)",
         "region_placeholder": "nyc",
         "secrets": [
-            {"name": "DIGITALOCEAN_ACCESS_TOKEN", "required": True, "description": "DigitalOcean personal access token with App Platform write scope.", "env_scoped": True},
-            {"name": "DO_APP_ID", "required": True, "description": "DigitalOcean App Platform UUID.", "env_scoped": True},
+            {"name": "DIGITALOCEAN_ACCESS_TOKEN", "required": True, "description": "DigitalOcean personal access token with App Platform write scope.", "env_scoped": False},
+            {"name": "DO_APP_ID", "required": True, "description": "DigitalOcean App Platform UUID.", "env_scoped": False},
         ],
         "variables": [],
         "setup_hint": "For DigitalOcean Droplets (VMs), choose 'VPS / Docker over SSH' instead.",
@@ -146,12 +146,12 @@ DEPLOY_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "region_label": "Namespace (optional)",
         "region_placeholder": "default",
         "secrets": [
-            {"name": "KUBECONFIG_B64", "required": True, "description": "Base64-encoded least-privilege kubeconfig scoped to the target namespace.", "env_scoped": True},
+            {"name": "KUBECONFIG_B64", "required": True, "description": "Base64-encoded least-privilege kubeconfig scoped to the target namespace.", "env_scoped": False},
         ],
         "variables": [
-            {"name": "K8S_NAMESPACE", "required": False, "description": "Kubernetes namespace.", "env_scoped": True, "default": "default"},
-            {"name": "K8S_DEPLOYMENT", "required": True, "description": "Kubernetes Deployment name.", "env_scoped": True, "default": ""},
-            {"name": "K8S_CONTAINER", "required": False, "description": "Container name inside the Deployment spec.", "env_scoped": True, "default": "app"},
+            {"name": "K8S_NAMESPACE", "required": False, "description": "Kubernetes namespace.", "env_scoped": False, "default": "default"},
+            {"name": "K8S_DEPLOYMENT", "required": True, "description": "Kubernetes Deployment name.", "env_scoped": False, "default": ""},
+            {"name": "K8S_CONTAINER", "required": False, "description": "Container name inside the Deployment spec.", "env_scoped": False, "default": "app"},
         ],
         "setup_hint": "Encode your scoped kubeconfig locally with: base64 -i kubeconfig | tr -d '\\n'",
     },
@@ -165,9 +165,9 @@ DEPLOY_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "region_label": "",
         "region_placeholder": "",
         "secrets": [
-            {"name": "COOLIFY_URL", "required": True, "description": "Base URL of your Coolify instance (https://...).", "env_scoped": True},
-            {"name": "COOLIFY_APP_UUID", "required": True, "description": "Target Coolify application UUID.", "env_scoped": True},
-            {"name": "COOLIFY_TOKEN", "required": True, "description": "Coolify API token with deploy permission.", "env_scoped": True},
+            {"name": "COOLIFY_URL", "required": True, "description": "Base URL of your Coolify instance (https://...).", "env_scoped": False},
+            {"name": "COOLIFY_APP_UUID", "required": True, "description": "Target Coolify application UUID.", "env_scoped": False},
+            {"name": "COOLIFY_TOKEN", "required": True, "description": "Coolify API token with deploy permission.", "env_scoped": False},
         ],
         "variables": [],
         "setup_hint": "Create a dedicated Coolify API token with minimal deploy permissions inside Coolify -> Keys & Tokens.",
@@ -182,8 +182,8 @@ DEPLOY_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "region_label": "",
         "region_placeholder": "",
         "secrets": [
-            {"name": "CLOUDFLARE_API_TOKEN", "required": True, "description": "Scoped Cloudflare API token (Workers Scripts / Pages Edit).", "env_scoped": True},
-            {"name": "CLOUDFLARE_ACCOUNT_ID", "required": True, "description": "Cloudflare Account ID.", "env_scoped": True},
+            {"name": "CLOUDFLARE_API_TOKEN", "required": True, "description": "Scoped Cloudflare API token (Workers Scripts / Pages Edit).", "env_scoped": False},
+            {"name": "CLOUDFLARE_ACCOUNT_ID", "required": True, "description": "Cloudflare Account ID.", "env_scoped": False},
         ],
         "variables": [],
         "setup_hint": "Create a custom API token in Cloudflare Dashboard scoped strictly to Workers/Pages Edit for your account.",
@@ -198,8 +198,8 @@ DEPLOY_PROVIDER_CATALOG: dict[str, dict[str, Any]] = {
         "region_label": "",
         "region_placeholder": "",
         "secrets": [
-            {"name": "DEPLOY_WEBHOOK_URL", "required": True, "description": "Target HTTPS deploy hook URL.", "env_scoped": True},
-            {"name": "DEPLOY_WEBHOOK_TOKEN", "required": False, "description": "Optional Bearer token sent in Authorization header.", "env_scoped": True},
+            {"name": "DEPLOY_WEBHOOK_URL", "required": True, "description": "Target HTTPS deploy hook URL.", "env_scoped": False},
+            {"name": "DEPLOY_WEBHOOK_TOKEN", "required": False, "description": "Optional Bearer token sent in Authorization header.", "env_scoped": False},
         ],
         "variables": [],
         "setup_hint": "Works with Dokploy, Render Deploy Hooks, Railway, Portainer webhooks, or any custom receiver.",
@@ -283,8 +283,8 @@ class OrgBlueprint:
         if self.central_gate_visibility not in VALID_VISIBILITIES:
             raise ValueError("central_gate_visibility must be 'public' or 'private'.")
         self.central_gate_repo_name = validate_repo_name(self.central_gate_repo_name)
-        if self.required_approvals < 0:
-            raise ValueError("required_approvals must be >= 0.")
+        if self.required_approvals < 0 or self.required_approvals > 6:
+            raise ValueError("required_approvals must be between 0 and 6.")
         self.default_branch = self.default_branch.strip() or "main"
         normalized_owners: list[str] = []
         for raw in self.codeowners:
@@ -316,6 +316,9 @@ class OrgBlueprint:
                 raise ValueError(
                     f"Invalid template {spec.template!r} for repo {spec.name!r}; expected {VALID_TEMPLATES}."
                 )
+            spec.stack = (spec.stack or "auto").strip().lower()
+            if spec.stack not in VALID_STACKS:
+                raise ValueError(f"Invalid stack {spec.stack!r} for repo {spec.name!r}; expected {VALID_STACKS}.")
             spec.deploy_provider = (spec.deploy_provider or "inherit").strip().lower()
             if spec.deploy_provider not in VALID_REPO_DEPLOY_PROVIDERS:
                 raise ValueError(
@@ -369,8 +372,15 @@ class OrgBlueprint:
             self.coolify_url = self.deploy_endpoint
         else:
             self.coolify_url = None
-        if self.deploy_provider == "coolify" and self.deploy_endpoint:
-            self.coolify_url = self.deploy_endpoint
+        for field_name, val in (
+            ("default_branch", self.default_branch),
+            ("deploy_environment", self.deploy_environment),
+            ("deploy_endpoint", self.deploy_endpoint),
+            ("deploy_region", self.deploy_region),
+            ("deploy_health_url", self.deploy_health_url),
+        ):
+            if val and ("\n" in val or "\r" in val):
+                raise ValueError(f"{field_name} must not contain newlines.")
         self.max_pr_lines = int(self.max_pr_lines if self.max_pr_lines is not None else 800)
         self.max_pr_files = int(self.max_pr_files if self.max_pr_files is not None else 25)
         if self.max_pr_lines < 50:
@@ -523,7 +533,7 @@ def compute_next_step(profile: CompanyProfile | None) -> str:
     if profile is None:
         return "blueprint"
     st = profile.bootstrap_state or {}
-    if not profile.blueprint and not st.get("blueprint_saved"):
+    if not profile.blueprint:
         return "blueprint"
     if not (profile.admin_app_id and profile.admin_installation_id):
         return "admin"
@@ -639,13 +649,8 @@ class ConfigStore:
         if self.is_admin_key_exposed_in_home(cleaned):
             return self.admin_key_path(cleaned), "home_unsealed"
 
-        # If profile was marked sealed (or sealed root exists with EACCES), report sealed_unreadable
-        try:
-            if self.admin_root.exists() and not os.access(self.admin_root, os.R_OK | os.X_OK):
-                return None, "sealed_unreadable"
-        except PermissionError:
-            return None, "sealed_unreadable"
-
+        # Check per-company profile flag first so sealing one company under /etc/dark-factory
+        # never falsely reports unrelated new companies as "sealed".
         try:
             prof = self.load_profile(cleaned)
             if prof.admin_key_sealed:

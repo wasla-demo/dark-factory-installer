@@ -1,0 +1,20 @@
+name: dark-factory-security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+jobs:
+  tier-3:
+    # Always pin a full 40-char commit SHA (never a floating branch or tag).
+    # Tier 3 needs no secrets — omit the secrets block completely.
+    uses: ORG_NAME/platform-gates/.github/workflows/tier-3.yml@727b4dfe83c31a773ea5cf68d8da10b1e25a0473
+    with:
+      gates_repo: ORG_NAME/platform-gates
+      gates_ref: 727b4dfe83c31a773ea5cf68d8da10b1e25a0473

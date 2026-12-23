@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+import shutil
+import subprocess
 from typing import Any
 
 from .github_app import GITHUB_API_BASE, GitHubAPIError, github_request
@@ -24,6 +27,15 @@ PROJECT_STATUS_OPTIONS: tuple[str, ...] = (
     "In Review",
     "Blocked",
     "Done",
+)
+
+_PROJECT_STATUS_META: tuple[dict[str, str], ...] = (
+    {"name": "Backlog", "color": "GRAY", "description": "Triaged work waiting for prioritization"},
+    {"name": "Ready (AI Approved)", "color": "GREEN", "description": "Approved spec labeled ai/ready for agent pickup"},
+    {"name": "In Progress", "color": "BLUE", "description": "Actively being implemented"},
+    {"name": "In Review", "color": "YELLOW", "description": "Open PR waiting on gates or human review"},
+    {"name": "Blocked", "color": "RED", "description": "Blocked by dependency, failing gate, or human decision"},
+    {"name": "Done", "color": "PURPLE", "description": "Merged and complete"},
 )
 
 PROJECT_PRIORITY_OPTIONS: tuple[dict[str, str], ...] = (
@@ -101,14 +113,26 @@ def sync_repo_milestones(
     for ms in DEFAULT_MILESTONES:
         if ms["title"].lower() in existing_titles:
             continue
-        github_request(
-            "POST",
-            f"/repos/{repo}/milestones",
-            token=token,
-            data={"title": ms["title"], "description": ms["description"], "state": "open"},
-            api_base=api_base,
-        )
-        created += 1
+        try:
+            github_request(
+                "POST",
+                f"/repos/{repo}/milestones",
+                token=token,
+                data={"title": ms["title"], "description": ms["description"], "state": "open"},
+                api_base=api_base,
+            )
+            created += 1
+        except GitHubAPIError as exc:
+            if exc.status in (403, 404, 422):
+                return {
+                    "status": "warn",
+                    "created": created,
+                    "detail": (
+                        f"Milestone sync partially stopped on {repo} at '{ms['title']}' "
+                        f"(HTTP {exc.status}: {exc.message}). Created={created}."
+                    ),
+                }
+            raise
 
     return {
         "status": "pass",
@@ -153,6 +177,10 @@ def bootstrap_org_project_v2(
                 ... on ProjectV2SingleSelectField {
                   id
                   name
+                  options {
+                    id
+                    name
+                  }
                 }
               }
             }
@@ -176,7 +204,8 @@ def bootstrap_org_project_v2(
                 "created": False,
                 "project_id": None,
                 "project_number": None,
-                "project_url": fallback_url,
+                "project_url": None,
+                "projects_list_url": fallback_url,
                 "title": title,
                 "detail": f"Could not resolve organization node ID for '{org}'.",
             }
@@ -205,6 +234,10 @@ def bootstrap_org_project_v2(
                       ... on ProjectV2SingleSelectField {
                         id
                         name
+                        options {
+                          id
+                          name
+                        }
                       }
                     }
                   }
@@ -223,12 +256,53 @@ def bootstrap_org_project_v2(
 
         project_id = target_node.get("id")
         project_number = target_node.get("number")
-        project_url = target_node.get("url") or fallback_url
-        existing_fields = {
-            str(f.get("name", "")).strip().lower()
+        project_url = target_node.get("url")
+        raw_fields = [
+            f
             for f in ((target_node.get("fields") or {}).get("nodes") or [])
             if isinstance(f, dict) and f.get("name")
-        }
+        ]
+        existing_fields = {str(f.get("name", "")).strip().lower() for f in raw_fields}
+
+        # Upgrade built-in Status field with the Dark Factory workflow columns when missing.
+        status_field = next(
+            (f for f in raw_fields if str(f.get("name", "")).strip().lower() == "status"),
+            None,
+        )
+        updated_fields: list[str] = []
+        if status_field and status_field.get("id"):
+            cur_opts = {
+                str(o.get("name", "")).strip().lower()
+                for o in (status_field.get("options") or [])
+                if isinstance(o, dict) and o.get("name")
+            }
+            desired_opts = {o["name"].lower() for o in _PROJECT_STATUS_META}
+            if not desired_opts.issubset(cur_opts):
+                update_mut = """
+                mutation($fieldId: ID!, $options: [ProjectV2SingleSelectFieldOptionInput!]!) {
+                  updateProjectV2Field(input: {
+                    fieldId: $fieldId,
+                    singleSelectOptions: $options
+                  }) {
+                    projectV2Field {
+                      ... on ProjectV2SingleSelectField { id name }
+                    }
+                  }
+                }
+                """
+                try:
+                    _graphql_request(
+                        query=update_mut,
+                        variables={
+                            "fieldId": status_field["id"],
+                            "options": list(_PROJECT_STATUS_META),
+                        },
+                        token=token,
+                        api_base=api_base,
+                    )
+                    updated_fields.append("Status")
+                except GitHubAPIError:
+                    pass
 
         created_fields: list[str] = []
         field_mut = """
@@ -268,11 +342,15 @@ def bootstrap_org_project_v2(
             "project_id": project_id,
             "project_number": project_number,
             "project_url": project_url,
+            "projects_list_url": fallback_url,
             "title": title,
             "created_fields": created_fields,
+            "updated_fields": updated_fields,
             "detail": (
                 f"{'Created' if created else 'Reused'} Project v2 '{title}' (#{project_number})"
-                + (f"; added fields: {', '.join(created_fields)}." if created_fields else ".")
+                + (f"; added fields: {', '.join(created_fields)}" if created_fields else "")
+                + (f"; updated fields: {', '.join(updated_fields)}" if updated_fields else "")
+                + "."
             ),
         }
     except GitHubAPIError as exc:
@@ -281,7 +359,8 @@ def bootstrap_org_project_v2(
             "created": False,
             "project_id": None,
             "project_number": None,
-            "project_url": fallback_url,
+            "project_url": None,
+            "projects_list_url": fallback_url,
             "title": title,
             "detail": (
                 f"Project v2 bootstrap skipped (HTTP {exc.status}: {exc.message}). "
@@ -331,6 +410,36 @@ def audit_org_security_posture(
 
     if not isinstance(org_data, dict):
         return {"org": org, "passed": True, "items": []}
+
+    # App installation tokens omit admin-only org fields (e.g. two_factor_requirement_enabled).
+    # Read-only fallback via local authenticated `gh` CLI when hitting the real GitHub API.
+    if (
+        org_data.get("two_factor_requirement_enabled") is None
+        and api_base == GITHUB_API_BASE
+        and shutil.which("gh")
+    ):
+        try:
+            proc = subprocess.run(
+                ["gh", "api", f"orgs/{org}"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                gh_org = json.loads(proc.stdout)
+                if isinstance(gh_org, dict):
+                    merged = dict(org_data)
+                    for key in (
+                        "two_factor_requirement_enabled",
+                        "default_repository_permission",
+                        "members_can_create_public_repositories",
+                    ):
+                        if merged.get(key) is None and gh_org.get(key) is not None:
+                            merged[key] = gh_org[key]
+                    org_data = merged
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+            pass
 
     # 1. 2FA enforcement
     two_fa = org_data.get("two_factor_requirement_enabled")

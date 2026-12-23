@@ -101,6 +101,10 @@ def run_security_proof(
 
     granted = dict(minted.permissions)
     forbidden_present = [p for p in FORBIDDEN_PERMISSIONS if p in granted]
+    if granted.get("issues") == "write":
+        forbidden_present.append("issues:write")
+    if granted.get("actions") == "write":
+        forbidden_present.append("actions:write")
     missing_required = [
         p
         for p, expected in (("contents", "write"), ("pull_requests", "write"))
@@ -155,6 +159,7 @@ def run_security_proof(
         )
 
     # 2. Verify installation repository selection doesn't expose holdout.
+    unscoped_token: str | None = None
     try:
         unscoped = mint_installation_token(
             app_id=app_id,
@@ -162,11 +167,13 @@ def run_security_proof(
             installation_id=installation_id,
             api_base=api_base,
         )
+        unscoped_token = unscoped.token
         visible = [
             r.get("full_name", "")
             for r in list_installation_repositories(unscoped.token, api_base=api_base)
         ]
-        holdout_exposed = bool(holdout_repo and holdout_repo in visible)
+        visible_lower = {v.lower() for v in visible}
+        holdout_exposed = bool(holdout_repo and holdout_repo.lower() in visible_lower)
         if holdout_exposed:
             checks.append(
                 ProofCheck(
@@ -220,12 +227,16 @@ def run_security_proof(
         )
 
     # 3. Verify holdout repository isolation (must return HTTP 404 or 403).
+    # Must test with the UNSCOPED installation token (not `minted.token`, which is
+    # already narrowed to `[repo]` and would always return 404 even if holdout is installed).
     if holdout_repo:
+        probe_token = unscoped_token or minted.token
+        probe_scope = "unscoped" if unscoped_token else "repo-scoped fallback"
         try:
             status, _ = github_request(
                 "GET",
                 f"/repos/{holdout_repo}",
-                token=minted.token,
+                token=probe_token,
                 api_base=api_base,
             )
             checks.append(
@@ -234,9 +245,9 @@ def run_security_proof(
                     title="Agent token cannot read private holdout repo",
                     status="fail",
                     detail=(
-                        f"SECURITY FAILURE: App token read {holdout_repo} with HTTP {status}!"
+                        f"SECURITY FAILURE: App {probe_scope} token read {holdout_repo} with HTTP {status}!"
                     ),
-                    evidence={"http_status": status, "holdout_repo": holdout_repo},
+                    evidence={"http_status": status, "holdout_repo": holdout_repo, "token_scope": probe_scope},
                 )
             )
         except GitHubAPIError as exc:
@@ -247,9 +258,9 @@ def run_security_proof(
                         title="Agent token cannot read private holdout repo",
                         status="pass",
                         detail=(
-                            f"GitHub rejected holdout read on {holdout_repo} with HTTP {exc.status}."
+                            f"GitHub rejected holdout read on {holdout_repo} ({probe_scope} token) with HTTP {exc.status}."
                         ),
-                        evidence={"http_status": exc.status, "message": exc.message},
+                        evidence={"http_status": exc.status, "message": exc.message, "token_scope": probe_scope},
                     )
                 )
             else:
@@ -310,8 +321,16 @@ def run_security_proof(
             )
         )
 
-    passed = all(c.status in ("pass", "skip", "warn") for c in checks) and any(
-        c.status == "pass" for c in checks
+    repo_scope_all = any(
+        c.id == "repo-selection-isolated"
+        and c.status == "warn"
+        and c.evidence.get("repository_selection") == "all"
+        for c in checks
+    )
+    passed = (
+        not repo_scope_all
+        and all(c.status in ("pass", "skip", "warn") for c in checks)
+        and any(c.status == "pass" for c in checks)
     )
     return ProofReport(
         company=company,

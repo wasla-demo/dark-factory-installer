@@ -385,7 +385,7 @@ class TestPolyglotSupport(unittest.TestCase):
         expectations = {
             "rust-axum": ("Cargo.toml", "src/main.rs", "Dockerfile", ".github/workflows/ci.yml"),
             "nestjs-api": ("package.json", "src/main.mjs", "test/health.test.mjs", "Dockerfile", ".github/workflows/ci.yml"),
-            "nextjs-app": ("package.json", "next.config.mjs", "app/api/health/route.ts", "Dockerfile", ".github/workflows/ci.yml"),
+            "nextjs-app": ("package.json", "next.config.mjs", "app/api/health/route.js", "Dockerfile", ".github/workflows/ci.yml"),
             "node-ts": ("package.json", "src/main.mjs", "test/health.test.mjs", "Dockerfile", ".github/workflows/ci.yml"),
             "python-fastapi": ("app/main.py", "requirements.txt", "Dockerfile", ".github/workflows/ci.yml"),
             "static-site": ("index.html", "README.md"),
@@ -549,9 +549,9 @@ class TestReviewerAutoDiscovery(unittest.TestCase):
         def fake_run(cmd, **kwargs):
             if cmd[:3] == ["gh", "auth", "status"]:
                 return mock.Mock(returncode=0, stdout="Logged in to github.com account alice\nLogged in to github.com account bob-personal\n", stderr="")
-            if cmd[:3] == ["gh", "api", "orgs/acme/members"]:
+            if "orgs/acme/members" in cmd:
                 return mock.Mock(returncode=0, stdout="alice\ncarol\n", stderr="")
-            if cmd[:3] == ["gh", "api", "orgs/acme/teams"]:
+            if "orgs/acme/teams" in cmd:
                 return mock.Mock(returncode=0, stdout="reviewers\n", stderr="")
             if cmd[:3] == ["gh", "auth", "token"]:
                 return mock.Mock(returncode=0, stdout="tok-placeholder\n", stderr="")
@@ -903,6 +903,221 @@ class TestProjectsAndOrgPosture(unittest.TestCase):
         self.assertNotIn("secrets: inherit", wf)
         self.assertNotIn("pull_request_target", wf)
         self.assertIn(".github/workflows/project-sync.yml", DARK_FACTORY_MANAGED_FILES)
+
+
+class TestAuditHardeningRegressions(unittest.TestCase):
+    def test_vendored_platform_gates_tests_pass_and_holdout_caller_generated(self) -> None:
+        tpl_dir = Path(__file__).resolve().parent.parent / "dark_factory" / "templates" / "platform_gates"
+        test_file = tpl_dir / "tests" / "test_platform_gates.py"
+        self.assertTrue(test_file.is_file(), f"Missing vendored test file: {test_file}")
+
+        sha = "f" * 40
+        spec = StarterRepoSpec(name="api", tier="1", visibility="public", create_holdout=True, template="nextjs-app")
+        files = render_starter_app_files(
+            org="acme-org",
+            spec=spec,
+            codeowners=["@alice", "@bob"],
+            central_gate_repo="acme-org/platform-gates",
+            central_gate_ref=sha,
+        )
+        self.assertIn(".github/workflows/holdout.yml", files)
+        self.assertIn("app/api/health/route.js", files)
+        self.assertIn('CMD ["node", ".next/standalone/server.js"]', files["Dockerfile"])
+        self.assertIn("PORT=8000", files["Dockerfile"])
+
+    def test_verify_coder_scope_blocks_dot_github_repo(self) -> None:
+        bp = OrgBlueprint(org_name="acme-corp", create_org_dot_github=True)
+        prof = CompanyProfile(
+            slug="acme",
+            owner="acme-corp",
+            repositories=["acme-corp/api", "acme-corp/.github"],
+            permissions={"contents": "write", "pull_requests": "write"},
+        )
+        res = verify_coder_scope(profile=prof, blueprint=bp, repository_selection="selected")
+        self.assertFalse(res["passed"])
+        self.assertTrue(any(".github" in issue for issue in res["issues"]))
+
+    def test_audit_repository_accepts_central_tier_checks_and_rejects_empty_full_prot(self) -> None:
+        from dark_factory.onboard import TIERS, audit_repository
+
+        central_checks = TIERS["2"]["central_required_checks"]
+
+        def fake_central(method, path, **kwargs):
+            if path == "/repos/acme/svc":
+                return 200, {"delete_branch_on_merge": True, "private": False}
+            if path == "/repos/acme/svc/branches/main":
+                return 200, {"protected": True, "protection": {"required_status_checks": {"contexts": central_checks}}}
+            if path == "/repos/acme/svc/branches/main/protection":
+                return 200, {
+                    "required_status_checks": {"strict": True, "contexts": central_checks},
+                    "required_pull_request_reviews": {"require_code_owner_reviews": True, "required_approving_review_count": 1},
+                }
+            if path == "/repos/acme/svc/actions/permissions/fork-pr-contributor-approval":
+                return 200, {"approval_policy": "all_external_contributors"}
+            if path == "/repos/acme/svc/contents/.github/workflows":
+                return 200, [{"name": "dark-factory-security.yml"}]
+            if path == "/repos/acme/svc/labels?per_page=100":
+                return 200, [{"name": "ai/ready"}, {"name": "type/security"}, {"name": "override/allow-large-pr"}]
+            return 200, {}
+
+        with mock.patch("dark_factory.onboard.github_request", side_effect=fake_central):
+            rep = audit_repository(repo="acme/svc", token="tok", tier="2", central_gate_repo="acme/platform-gates")
+        bp_item = next(i for i in rep.items if i.id == "branch-protection")
+        self.assertEqual(bp_item.status, "pass", bp_item.detail)
+
+        def fake_empty_prot(method, path, **kwargs):
+            if path == "/repos/acme/svc/branches/main":
+                return 200, {"protected": True, "protection": {}}
+            if path == "/repos/acme/svc/branches/main/protection":
+                return 200, {"required_status_checks": None, "required_pull_request_reviews": {}}
+            return fake_central(method, path, **kwargs)
+
+        with mock.patch("dark_factory.onboard.github_request", side_effect=fake_empty_prot):
+            rep2 = audit_repository(repo="acme/svc", token="tok", tier="2")
+        bp_item2 = next(i for i in rep2.items if i.id == "branch-protection")
+        self.assertEqual(bp_item2.status, "fail", bp_item2.detail)
+
+    def test_proof_uses_unscoped_token_blocks_issues_write_and_all_repos(self) -> None:
+        from dark_factory.github_app import GitHubAPIError, MintedToken
+        from dark_factory.proof import run_security_proof
+
+        def fake_mint(*, repositories=None, **kwargs):
+            tok = "scoped-tok" if repositories else "unscoped-tok"
+            return MintedToken(
+                token=tok,
+                expires_at="2099-01-01T00:00:00Z",
+                permissions={"contents": "write", "pull_requests": "write", "issues": "write"},
+                repository_selection="all",
+                repositories=[],
+            )
+
+        def fake_gh(method, path, *, token=None, **kwargs):
+            if path == "/repos/acme/api-holdout":
+                # Only the unscoped token exposes the holdout repo!
+                if token == "unscoped-tok":
+                    return 200, {"full_name": "acme/api-holdout"}
+                raise GitHubAPIError(404, "Not Found")
+            return 200, {}
+
+        with mock.patch("dark_factory.proof.mint_installation_token", side_effect=fake_mint), \
+             mock.patch("dark_factory.proof.list_installation_repositories", return_value=[{"full_name": "acme/api"}]), \
+             mock.patch("dark_factory.proof.github_request", side_effect=fake_gh):
+            report = run_security_proof(
+                company="acme",
+                app_id=1,
+                private_key_path=Path("/dev/null"),
+                installation_id=2,
+                repo="acme/api",
+                holdout_repo="acme/api-holdout",
+                run_write_probes=False,
+            )
+        self.assertFalse(report.passed)
+        by_id = {c.id: c for c in report.checks}
+        self.assertEqual(by_id["token-mint-and-scope"].status, "fail")
+        self.assertEqual(by_id["repo-selection-isolated"].status, "warn")
+        self.assertEqual(by_id["holdout-isolation"].status, "fail")
+
+    def test_uninstall_preserves_apps_and_keys_when_repo_revert_fails(self) -> None:
+        from dark_factory.config import ConfigStore
+        from dark_factory.github_app import GitHubAPIError, MintedToken
+        from dark_factory.uninstall import execute_uninstall
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = ConfigStore(root=root / "cfg", admin_root=root / "sealed")
+            pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n"
+            store.save_private_key("acme", pem)
+            store.save_admin_private_key("acme", pem)
+            store.save_profile(
+                CompanyProfile(
+                    slug="acme",
+                    owner="AcmeOrg",
+                    account_type="organization",
+                    app_id=11,
+                    app_slug="acme-df-coder",
+                    installation_id=12,
+                    admin_app_id=21,
+                    admin_app_slug="acme-df-admin",
+                    admin_installation_id=22,
+                    repositories=["AcmeOrg/app"],
+                )
+            )
+            fake_mint = MintedToken(token="t", expires_at="", permissions={}, repository_selection="all", repositories=[])
+            with mock.patch("dark_factory.uninstall.mint_installation_token", return_value=fake_mint), \
+                 mock.patch("dark_factory.uninstall.list_installation_repositories", return_value=[{"full_name": "AcmeOrg/app", "private": False, "default_branch": "main"}]), \
+                 mock.patch("dark_factory.uninstall.github_request", side_effect=GitHubAPIError(500, "boom")), \
+                 mock.patch("dark_factory.uninstall.delete_app_installation") as mock_del_app:
+                receipt = execute_uninstall(store=store, slug="acme", confirm_slug="acme", mode="full")
+            self.assertFalse(receipt["passed"])
+            mock_del_app.assert_not_called()
+            self.assertTrue(store.company_dir("acme").exists())
+            self.assertTrue(any(s["id"] == "apps-preserved" for s in receipt["steps"]))
+
+    def test_wizard_host_header_and_secrets_error_key(self) -> None:
+        import http.client
+        import threading
+        import urllib.error
+        import urllib.request
+
+        from dark_factory.config import ConfigStore
+        from dark_factory.wizard import create_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(root=Path(tmp) / "cfg", admin_root=Path(tmp) / "sealed")
+            store.save_profile(CompanyProfile(slug="acme", owner="AcmeOrg", account_type="organization"))
+            server, state = create_server(store, port=0)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/api/state", headers={"Host": "evil.example.com"})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, 403)
+                conn.close()
+
+                with mock.patch("dark_factory.wizard.push_repo_secret", return_value=(False, "gh auth missing")):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/secrets/push",
+                        data=json.dumps({
+                            "company": "acme",
+                            "repo": "AcmeOrg/app",
+                            "name": "HOLDOUT_TOKEN",
+                            "value": "placeholder",
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-DF-CSRF": state.csrf_token},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req)
+                    self.assertEqual(ctx.exception.code, 400)
+                    body = json.loads(ctx.exception.read().decode("utf-8"))
+                    self.assertEqual(body.get("error"), "gh auth missing")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_resolve_admin_key_path_multi_company_isolation(self) -> None:
+        from dark_factory.config import ConfigStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sealed_root = root / "sealed"
+            store = ConfigStore(root=root / "cfg", admin_root=sealed_root)
+            pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n"
+
+            store.save_profile(CompanyProfile(slug="company-a", owner="OrgA", account_type="organization", admin_key_sealed=True))
+            store.save_admin_private_key("company-b", pem)
+            store.save_profile(CompanyProfile(slug="company-b", owner="OrgB", account_type="organization", admin_key_sealed=False))
+
+            # Simulate an unreadable sealed directory (e.g., owned by root).
+            with mock.patch("pathlib.Path.is_file", side_effect=PermissionError("denied")):
+                _pa, loc_a = store.resolve_admin_key_path("company-a")
+            pb, loc_b = store.resolve_admin_key_path("company-b")
+            self.assertEqual(loc_a, "sealed_unreadable")
+            self.assertEqual(loc_b, "home_unsealed")
+            self.assertIsNotNone(pb)
 
 
 if __name__ == "__main__":

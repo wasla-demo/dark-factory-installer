@@ -75,10 +75,20 @@ def sync_repository_labels(
     api_base: str = GITHUB_API_BASE,
 ) -> dict[str, Any]:
     """Idempotently sync the enterprise label taxonomy to a GitHub repository."""
+    existing_items: list[dict[str, Any]] = []
     try:
-        _, existing_raw = github_request(
-            "GET", f"/repos/{repo}/labels?per_page=100", token=token, api_base=api_base
-        )
+        for page in range(1, 11):
+            _, batch = github_request(
+                "GET",
+                f"/repos/{repo}/labels?per_page=100&page={page}",
+                token=token,
+                api_base=api_base,
+            )
+            if not isinstance(batch, list):
+                break
+            existing_items.extend(item for item in batch if isinstance(item, dict))
+            if len(batch) < 100:
+                break
     except GitHubAPIError as exc:
         if exc.status in (403, 404):
             return {
@@ -94,42 +104,49 @@ def sync_repository_labels(
         raise
 
     existing: dict[str, dict[str, Any]] = {}
-    if isinstance(existing_raw, list):
-        for item in existing_raw:
-            if isinstance(item, dict) and item.get("name"):
-                existing[str(item["name"]).lower()] = item
+    for item in existing_items:
+        if item.get("name"):
+            existing[str(item["name"]).lower()] = item
 
     created = 0
     updated = 0
     pruned = 0
+    errors: list[str] = []
 
     for label in ENTERPRISE_LABELS:
         name = label["name"]
         color = label["color"].lower().lstrip("#")
         desc = label["description"]
         current = existing.get(name.lower())
-        if current is None:
-            github_request(
-                "POST",
-                f"/repos/{repo}/labels",
-                token=token,
-                data={"name": name, "color": color, "description": desc},
-                api_base=api_base,
-            )
-            created += 1
-        else:
-            cur_color = str(current.get("color") or "").lower().lstrip("#")
-            cur_desc = str(current.get("description") or "")
-            if cur_color != color or cur_desc != desc:
-                encoded = urllib.parse.quote(str(current["name"]), safe="")
+        try:
+            if current is None:
                 github_request(
-                    "PATCH",
-                    f"/repos/{repo}/labels/{encoded}",
+                    "POST",
+                    f"/repos/{repo}/labels",
                     token=token,
-                    data={"new_name": name, "color": color, "description": desc},
+                    data={"name": name, "color": color, "description": desc},
                     api_base=api_base,
                 )
-                updated += 1
+                created += 1
+            else:
+                cur_name = str(current["name"])
+                cur_color = str(current.get("color") or "").lower().lstrip("#")
+                cur_desc = str(current.get("description") or "")
+                if cur_color != color or cur_desc != desc or cur_name != name:
+                    encoded = urllib.parse.quote(cur_name, safe="")
+                    github_request(
+                        "PATCH",
+                        f"/repos/{repo}/labels/{encoded}",
+                        token=token,
+                        data={"new_name": name, "color": color, "description": desc},
+                        api_base=api_base,
+                    )
+                    updated += 1
+        except GitHubAPIError as exc:
+            if exc.status in (403, 404, 422):
+                errors.append(f"{name}: HTTP {exc.status}")
+                continue
+            raise
 
     if prune_defaults:
         desired_lower = {lb["name"].lower() for lb in ENTERPRISE_LABELS}
@@ -148,13 +165,14 @@ def sync_repository_labels(
                     pass
 
     return {
-        "status": "pass",
+        "status": "warn" if errors else "pass",
         "created": created,
         "updated": updated,
         "pruned": pruned,
         "total": len(ENTERPRISE_LABELS),
         "detail": (
             f"Synced {len(ENTERPRISE_LABELS)} enterprise labels "
-            f"(created={created}, updated={updated}, pruned={pruned})."
+            f"(created={created}, updated={updated}, pruned={pruned})"
+            + (f"; warnings: {', '.join(errors[:5])}." if errors else ".")
         ),
     }
