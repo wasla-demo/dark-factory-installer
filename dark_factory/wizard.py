@@ -47,6 +47,7 @@ from .proof import run_security_proof
 from .provision import provision_repository, resolve_central_gate_sha
 from .secrets_helper import (
     check_gh_auth,
+    discover_org_profile,
     discover_org_reviewers,
     discover_user_organizations,
     push_repo_secret,
@@ -376,6 +377,17 @@ def make_handler(wizard_state: WizardState):
 
             if parsed.path == "/api/secrets/status":
                 self._send_json(check_gh_auth())
+                return
+
+            if parsed.path == "/api/github/org-info":
+                org = (qs.get("org") or [""])[0]
+                acct_type = (qs.get("account_type") or ["organization"])[0]
+                try:
+                    self._send_json(discover_org_profile(org, account_type=acct_type))
+                except subprocess.TimeoutExpired:
+                    self._send_json({"error": "Timed out querying GitHub CLI for organization details."}, status=504)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
                 return
 
             if parsed.path == "/api/github/orgs":

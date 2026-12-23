@@ -329,6 +329,90 @@ def discover_user_organizations() -> dict[str, Any]:
     }
 
 
+def discover_org_profile(org: str, account_type: str = "organization") -> dict[str, Any]:
+    """Auto-discover org slug, GitHub plan, 2FA posture, and CODEOWNERS candidates via local `gh` CLI."""
+    import json
+
+    cleaned_org = org.strip()
+    if not cleaned_org or not ORG_NAME_RE.match(cleaned_org):
+        raise ValueError(
+            f"Invalid GitHub organization/account name: {org!r} (letters, digits, and '-' only)."
+        )
+    acct_type = (account_type or "organization").strip().lower()
+    if acct_type not in ("organization", "personal"):
+        acct_type = "organization"
+
+    rev = discover_org_reviewers(cleaned_org, account_type=acct_type)
+    slug = re.sub(r"[^a-z0-9_-]+", "-", cleaned_org.lower()).strip("-")
+    plan_raw = ""
+    github_plan = "free"
+    two_factor_enabled: bool | None = None
+
+    if acct_type == "organization" and rev.get("gh_authenticated"):
+        raw_accounts = [a.lstrip("@") for a in (rev.get("local_accounts") or []) if a]
+        attempts: list[dict[str, str] | None] = [None]
+        if len(raw_accounts) > 1:
+            for acct in raw_accounts:
+                try:
+                    tok_proc = subprocess.run(
+                        ["gh", "auth", "token", "--user", acct],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    continue
+                tok = (tok_proc.stdout or "").strip()
+                if tok_proc.returncode == 0 and tok:
+                    env_copy = dict(os.environ)
+                    env_copy["GH_TOKEN"] = tok
+                    attempts.append(env_copy)
+
+        for env_map in attempts:
+            try:
+                proc = subprocess.run(
+                    ["gh", "api", f"orgs/{cleaned_org}"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env_map,
+                    timeout=6,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                continue
+            if proc.returncode != 0 or not (proc.stdout or "").strip():
+                continue
+            try:
+                org_json = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(org_json, dict):
+                continue
+            plan_obj = org_json.get("plan")
+            if isinstance(plan_obj, dict) and plan_obj.get("name"):
+                plan_raw = str(plan_obj["name"]).strip().lower()
+                if plan_raw in ("team", "business", "business_plus", "enterprise"):
+                    github_plan = "team"
+                else:
+                    github_plan = "free"
+            tfa = org_json.get("two_factor_requirement_enabled")
+            if isinstance(tfa, bool):
+                two_factor_enabled = tfa
+            if plan_raw or two_factor_enabled is not None:
+                break
+
+    return {
+        **rev,
+        "slug": slug,
+        "github_plan": github_plan,
+        "plan_raw": plan_raw or github_plan,
+        "two_factor_enabled": two_factor_enabled,
+    }
+
+
 def delete_repo_secret(
     *,
     repo: str,

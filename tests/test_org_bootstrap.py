@@ -1193,6 +1193,56 @@ class TestUserOrgDiscovery(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_discover_org_profile_and_org_info_endpoint(self) -> None:
+        import threading
+        import urllib.request
+
+        from dark_factory.config import ConfigStore
+        from dark_factory.secrets_helper import discover_org_profile
+        from dark_factory.wizard import create_server
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:3] == ["gh", "auth", "status"]:
+                return mock.Mock(returncode=0, stdout="Logged in to github.com account alice\n", stderr="")
+            if "orgs/AhmedNGalal/members" in cmd:
+                return mock.Mock(returncode=0, stdout="qbizns\n", stderr="")
+            if "orgs/AhmedNGalal/teams" in cmd:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            if cmd[:3] == ["gh", "api", "orgs/AhmedNGalal"]:
+                return mock.Mock(
+                    returncode=0,
+                    stdout=json.dumps({"plan": {"name": "team"}, "two_factor_requirement_enabled": True}),
+                    stderr="",
+                )
+            return mock.Mock(returncode=1, stdout="", stderr="")
+
+        with mock.patch("dark_factory.secrets_helper.shutil.which", return_value="/usr/bin/gh"), \
+             mock.patch("dark_factory.secrets_helper.subprocess.run", side_effect=fake_run):
+            info = discover_org_profile("AhmedNGalal", account_type="organization")
+        self.assertEqual(info["slug"], "ahmedngalal")
+        self.assertEqual(info["github_plan"], "team")
+        self.assertTrue(info["two_factor_enabled"])
+        self.assertEqual(info["suggested"], ["@qbizns"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(root=Path(tmp) / "cfg", admin_root=Path(tmp) / "sealed")
+            server, state = create_server(store, port=0)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                with mock.patch("dark_factory.wizard.discover_org_profile", return_value=info):
+                    with urllib.request.urlopen(
+                        f"{state.base_url}/api/github/org-info?org=AhmedNGalal&account_type=organization", timeout=5
+                    ) as r:
+                        self.assertEqual(r.status, 200)
+                        body = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(body["slug"], "ahmedngalal")
+                self.assertEqual(body["github_plan"], "team")
+                self.assertEqual(body["suggested"], ["@qbizns"])
+            finally:
+                server.shutdown()
+                server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
