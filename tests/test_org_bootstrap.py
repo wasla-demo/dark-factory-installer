@@ -1120,5 +1120,79 @@ class TestAuditHardeningRegressions(unittest.TestCase):
             self.assertIsNotNone(pb)
 
 
+class TestUserOrgDiscovery(unittest.TestCase):
+    def test_discover_user_organizations_dedupes_and_handles_missing_gh(self) -> None:
+        from dark_factory.secrets_helper import discover_user_organizations
+
+        with mock.patch("dark_factory.secrets_helper.shutil.which", return_value=None):
+            missing = discover_user_organizations()
+        self.assertFalse(missing["gh_authenticated"])
+        self.assertEqual(missing["organizations"], [])
+        self.assertEqual(missing["existing_orgs_url"], "https://github.com/settings/organizations")
+        self.assertEqual(missing["create_org_url"], "https://github.com/organizations/plan")
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:3] == ["gh", "auth", "status"]:
+                return mock.Mock(
+                    returncode=0,
+                    stdout="Logged in to github.com account alice\nLogged in to github.com account bob\n",
+                    stderr="",
+                )
+            if cmd[:3] == ["gh", "auth", "token"]:
+                return mock.Mock(returncode=0, stdout="tok-placeholder\n", stderr="")
+            if "user/orgs" in cmd:
+                if (kwargs.get("env") or {}).get("GH_TOKEN") == "tok-placeholder":
+                    return mock.Mock(returncode=0, stdout="AcmeOrg\nBetaLabs\n", stderr="")
+                return mock.Mock(returncode=0, stdout="acmeorg\n", stderr="")
+            return mock.Mock(returncode=1, stdout="", stderr="")
+
+        with mock.patch("dark_factory.secrets_helper.shutil.which", return_value="/usr/bin/gh"), \
+             mock.patch("dark_factory.secrets_helper.subprocess.run", side_effect=fake_run):
+            res = discover_user_organizations()
+        self.assertTrue(res["gh_authenticated"])
+        self.assertEqual(res["organizations"], ["acmeorg", "BetaLabs"])
+        self.assertEqual(res["personal_accounts"], ["alice", "bob"])
+
+    def test_wizard_github_orgs_endpoint_and_step1_ui(self) -> None:
+        import threading
+        import urllib.request
+
+        from dark_factory.config import ConfigStore
+        from dark_factory.wizard import create_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(root=Path(tmp) / "cfg", admin_root=Path(tmp) / "sealed")
+            server, state = create_server(store, port=0)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                fake_payload = {
+                    "gh_authenticated": True,
+                    "organizations": ["AcmeOrg"],
+                    "personal_accounts": ["alice"],
+                    "existing_orgs_url": "https://github.com/settings/organizations",
+                    "create_org_url": "https://github.com/organizations/plan",
+                    "detail": "Found 1 GitHub organization(s).",
+                }
+                with mock.patch("dark_factory.wizard.discover_user_organizations", return_value=fake_payload):
+                    with urllib.request.urlopen(f"{state.base_url}/api/github/orgs", timeout=5) as r:
+                        self.assertEqual(r.status, 200)
+                        data = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(data["organizations"], ["AcmeOrg"])
+                self.assertEqual(data["existing_orgs_url"], "https://github.com/settings/organizations")
+                self.assertEqual(data["create_org_url"], "https://github.com/organizations/plan")
+
+                with urllib.request.urlopen(f"{state.base_url}/", timeout=5) as r:
+                    html = r.read().decode("utf-8")
+                self.assertIn("https://github.com/settings/organizations", html)
+                self.assertIn("Use Existing Organization", html)
+                self.assertIn("setOrgSetupMode", html)
+                self.assertIn("existingOrgChips", html)
+                self.assertIn("pickExistingOrg", html)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -45,7 +45,13 @@ from .org_bootstrap import bootstrap_organization, verify_coder_scope
 from .projects import audit_org_security_posture
 from .proof import run_security_proof
 from .provision import provision_repository, resolve_central_gate_sha
-from .secrets_helper import check_gh_auth, discover_org_reviewers, push_repo_secret, push_repo_variable
+from .secrets_helper import (
+    check_gh_auth,
+    discover_org_reviewers,
+    discover_user_organizations,
+    push_repo_secret,
+    push_repo_variable,
+)
 from .uninstall import build_uninstall_preview, execute_uninstall, verify_clean_uninstall
 
 TEMPLATE_PATH = Path(__file__).parent / "templates" / "wizard.html"
@@ -370,6 +376,13 @@ def make_handler(wizard_state: WizardState):
 
             if parsed.path == "/api/secrets/status":
                 self._send_json(check_gh_auth())
+                return
+
+            if parsed.path == "/api/github/orgs":
+                try:
+                    self._send_json(discover_user_organizations())
+                except subprocess.TimeoutExpired:
+                    self._send_json({"error": "Timed out querying GitHub CLI for organizations."}, status=504)
                 return
 
             if parsed.path == "/api/github/reviewers":

@@ -263,6 +263,72 @@ def discover_org_reviewers(org: str, account_type: str = "organization") -> dict
     }
 
 
+def discover_user_organizations() -> dict[str, Any]:
+    """Discover GitHub Organizations & signed-in personal accounts via local `gh` CLI (zero tokens exposed)."""
+    existing_orgs_url = "https://github.com/settings/organizations"
+    create_org_url = "https://github.com/organizations/plan"
+
+    auth = check_gh_auth()
+    gh_ok = bool(auth.get("installed") and auth.get("authenticated"))
+    raw_accounts = list(auth.get("accounts") or [])
+
+    if not gh_ok:
+        return {
+            "gh_authenticated": False,
+            "organizations": [],
+            "personal_accounts": [],
+            "existing_orgs_url": existing_orgs_url,
+            "create_org_url": create_org_url,
+            "detail": "Sign in to GitHub CLI (`gh auth login`) to auto-list your organizations, or type your org name below.",
+        }
+
+    attempts: list[dict[str, str] | None] = [None]
+    if len(raw_accounts) > 1:
+        for acct in raw_accounts:
+            try:
+                tok_proc = subprocess.run(
+                    ["gh", "auth", "token", "--user", acct],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                continue
+            tok = (tok_proc.stdout or "").strip()
+            if tok_proc.returncode == 0 and tok:
+                env_copy = dict(os.environ)
+                env_copy["GH_TOKEN"] = tok
+                attempts.append(env_copy)
+
+    orgs: list[str] = []
+    seen_lower: set[str] = set()
+    for env_map in attempts:
+        ok, lines = _gh_api_lines("user/orgs", ".[].login", env=env_map)
+        if not ok:
+            continue
+        for login in lines:
+            cleaned = login.strip()
+            if cleaned and cleaned.lower() not in seen_lower:
+                seen_lower.add(cleaned.lower())
+                orgs.append(cleaned)
+
+    if orgs:
+        detail = f"Found {len(orgs)} GitHub organization(s) via gh CLI — click one to auto-fill Step 1."
+    else:
+        detail = "No organizations returned via gh CLI — check View My GitHub Orgs or type your org name below."
+
+    return {
+        "gh_authenticated": True,
+        "organizations": orgs,
+        "personal_accounts": raw_accounts,
+        "existing_orgs_url": existing_orgs_url,
+        "create_org_url": create_org_url,
+        "detail": detail,
+    }
+
+
 def delete_repo_secret(
     *,
     repo: str,
