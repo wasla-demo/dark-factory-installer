@@ -145,6 +145,7 @@
   .pill.allow { background: rgba(34,197,94,.12); color: #86efac; border-color: rgba(34,197,94,.3); }
   .pill.deny { background: rgba(239,68,68,.12); color: #fca5a5; border-color: rgba(239,68,68,.3); }
   .pill.warn { background: rgba(245,158,11,.12); color: #fcd34d; border-color: rgba(245,158,11,.3); }
+  .pill.info { background: rgba(56,189,248,.12); color: #7dd3fc; border-color: rgba(56,189,248,.35); }
   .badge { font-size: 11px; padding: 3px 9px; border-radius: 999px; font-weight: 700; }
   .badge.ok { background: rgba(34,197,94,.15); color: #4ade80; }
   .badge.warn { background: rgba(245,158,11,.15); color: #fcd34d; }
@@ -402,6 +403,30 @@
           </div>
         </div>
 
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line);">
+          <div class="tiny" style="font-weight:700;color:#7dd3fc;margin-bottom:8px;">Role-Model Showcase Repo (Recommended — Live Mid-Sprint Demo)</div>
+          <label style="display:flex;align-items:center;gap:8px;margin:0 0 10px;color:var(--text);font-size:13px;cursor:pointer;">
+            <input type="checkbox" id="bEnableShowcase" checked onchange="toggleShowcaseFields();updateBlueprintWarnings();" style="width:auto;" />
+            <span>Install default Role-Model Showcase Repo + private <code>*-holdout</code> + seeded Kanban board, 5 Issues &amp; Clean/Blocked PRs</span>
+          </label>
+          <div id="showcaseFields" class="grid-2">
+            <div>
+              <label for="bShowcaseName">Showcase Repo Name</label>
+              <input id="bShowcaseName" value="df-role-model-demo" placeholder="df-role-model-demo" oninput="updateBlueprintWarnings()" />
+            </div>
+            <div>
+              <label for="bShowcaseStack">Showcase Stack</label>
+              <select id="bShowcaseStack">
+                <option value="python-fastapi" selected>Python (FastAPI)</option>
+                <option value="nestjs-api">NestJS / Node API</option>
+                <option value="nextjs-app">Next.js App (Standalone)</option>
+                <option value="rust-axum">Rust Service (Cargo)</option>
+              </select>
+            </div>
+          </div>
+          <div id="showcaseVisNote" class="tiny" style="margin-top:6px;">Visibility matches your GitHub plan automatically (Public on Free for live branch protection, Private on Team). Removable anytime in 1 click via Uninstall.</div>
+        </div>
+
         <div style="margin-top:18px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
             <div>
@@ -489,6 +514,7 @@
         </div>
       </div>
 
+      <div id="bootstrapTourCard" class="card" style="display:none;border-color:rgba(56,189,248,.45);"></div>
       <div id="bootstrapOutput" class="check-list"></div>
     </section>
 
@@ -605,6 +631,7 @@
         <pre id="agentSnippet">Select a company to generate agent setup commands.</pre>
       </div>
 
+      <div id="verifyTourCard" class="card" style="display:none;border-color:rgba(56,189,248,.45);"></div>
       <div id="verifyOutput" class="check-list"></div>
 
       <div class="card">
@@ -672,7 +699,10 @@
 
         <div style="margin-top:16px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
           <strong style="font-size:13px;">2. Select Repositories &amp; Action</strong>
-          <button class="secondary sm" onclick="loadUninstallPreview()">Refresh Live Repo List</button>
+          <div class="actions">
+            <button type="button" class="secondary sm" onclick="selectShowcaseForDelete()">Select Demo Repos Only</button>
+            <button class="secondary sm" onclick="loadUninstallPreview()">Refresh Live Repo List</button>
+          </div>
         </div>
         <table class="repo-table">
           <thead>
@@ -958,6 +988,42 @@ function renderStarterRows() {
   `).join('');
 }
 
+function toggleShowcaseFields() {
+  const on = document.getElementById('bEnableShowcase').checked;
+  const fields = document.getElementById('showcaseFields');
+  if (fields) fields.style.opacity = on ? '1' : '0.45';
+  document.getElementById('bShowcaseName').disabled = !on;
+  document.getElementById('bShowcaseStack').disabled = !on;
+}
+
+function renderShowcaseTour(containerId, showcase) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  if (!showcase || typeof showcase !== 'object' || !showcase.repo) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  const safeHref = (u) => (u && String(u).startsWith('https://')) ? String(u) : '';
+  const links = [];
+  if (safeHref(showcase.project_url)) links.push({ label: 'Open Kanban Board (Project v2)', url: showcase.project_url });
+  if (safeHref(showcase.ai_ready_issue_url)) links.push({ label: 'Open ai/ready Issue', url: showcase.ai_ready_issue_url });
+  if (showcase.clean_pr && safeHref(showcase.clean_pr.url)) links.push({ label: `Clean Green PR #${showcase.clean_pr.number || ''}`.trim(), url: showcase.clean_pr.url });
+  if (showcase.blocked_pr && safeHref(showcase.blocked_pr.url)) links.push({ label: `Blocked Guardrail PR #${showcase.blocked_pr.number || ''}`.trim(), url: showcase.blocked_pr.url });
+  if (safeHref(showcase.walkthrough_url)) links.push({ label: 'Read WALKTHROUGH.md', url: showcase.walkthrough_url });
+  if (!links.length) {
+    el.style.display = 'none';
+    el.innerHTML = '';
+    return;
+  }
+  el.style.display = 'block';
+  el.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">`
+    + `<strong style="font-size:14px;color:#7dd3fc;">Tour Your Live Dark Factory (<code>${esc(showcase.repo)}</code>)</strong>`
+    + `<span class="badge ok">${esc(showcase.board_items_synced || 0)} Kanban cards synced</span></div>`
+    + `<div class="tiny" style="margin-bottom:10px;">${esc(showcase.detail || 'Explore the mid-sprint tickets, clean PR, and blocked PR below.')}</div>`
+    + `<div class="actions">${links.map(l => `<a class="link-btn" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a>`).join('')}</div>`;
+}
+
 function collectBlueprint() {
   const ownersRaw = document.getElementById('bOwners').value.trim();
   const codeowners = ownersRaw ? ownersRaw.replace(/,/g, ' ').split(/\s+/).filter(Boolean) : [];
@@ -984,6 +1050,9 @@ function collectBlueprint() {
     enable_project_board: document.getElementById('bEnableProjectBoard').checked,
     enable_milestones: document.getElementById('bEnableMilestones').checked,
     max_pr_lines: parseInt(document.getElementById('bMaxPrLines').value || '800', 10),
+    enable_showcase_repo: document.getElementById('bEnableShowcase').checked,
+    showcase_repo_name: document.getElementById('bShowcaseName').value.trim() || 'df-role-model-demo',
+    showcase_stack: document.getElementById('bShowcaseStack').value || 'python-fastapi',
     starter_repos: STARTER_REPOS.filter(r => r.name && r.name.trim()),
   };
 }
@@ -1019,7 +1088,7 @@ function _clearTransientPanels() {
     'bootstrapOutput', 'coderScopeOutput', 'secretsOutput', 'verifyOutput',
     'manageOutput', 'scaffoldOutput', 'uninstallOutput', 'uninstallLinks'
   ].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = ''; });
-  ['uninstallPreviewBox', 'uninstallCompleteCard', 'uProgressWrap'].forEach(id => {
+  ['uninstallPreviewBox', 'uninstallCompleteCard', 'uProgressWrap', 'bootstrapTourCard', 'verifyTourCard'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.style.display = 'none';
   });
@@ -1054,6 +1123,10 @@ function startNewOrg() {
   document.getElementById('bEnableProjectBoard').checked = true;
   document.getElementById('bEnableMilestones').checked = true;
   document.getElementById('bMaxPrLines').value = '800';
+  document.getElementById('bEnableShowcase').checked = true;
+  document.getElementById('bShowcaseName').value = 'df-role-model-demo';
+  document.getElementById('bShowcaseStack').value = 'python-fastapi';
+  toggleShowcaseFields();
   onDeployProviderChange();
   STARTER_REPOS = [];
   renderStarterRows();
@@ -1110,6 +1183,10 @@ function selectCompany(slug) {
   document.getElementById('bEnableProjectBoard').checked = bp.enable_project_board !== false;
   document.getElementById('bEnableMilestones').checked = bp.enable_milestones !== false;
   document.getElementById('bMaxPrLines').value = String(bp.max_pr_lines != null ? bp.max_pr_lines : 800);
+  document.getElementById('bEnableShowcase').checked = Boolean(bp.enable_showcase_repo);
+  document.getElementById('bShowcaseName').value = bp.showcase_repo_name || 'df-role-model-demo';
+  document.getElementById('bShowcaseStack').value = bp.showcase_stack || 'python-fastapi';
+  toggleShowcaseFields();
   onDeployProviderChange();
   STARTER_REPOS = JSON.parse(JSON.stringify(bp.starter_repos || []));
   renderStarterRows();
@@ -1272,6 +1349,11 @@ function renderContext() {
   const starters = bp.starter_repos || [];
   let previewHtml = `<div><strong>Will create / verify:</strong></div><ul style="margin:6px 0 0;padding-left:18px;">`;
   previewHtml += `<li><code>${esc(gateFull)}</code> (${esc(bp.central_gate_visibility || 'public')}, locked <code>${esc(bp.default_branch || 'main')}</code>)</li>`;
+  if (bp.enable_showcase_repo) {
+    const scName = bp.showcase_repo_name || 'df-role-model-demo';
+    const scVis = (bp.github_plan || 'free') === 'free' ? 'public' : 'private';
+    previewHtml += `<li><code>${esc(ACTIVE.owner)}/${esc(scName)}</code> <strong>(Role-Model Showcase</strong>, Tier 1, ${esc(scVis)}, ${esc(bp.showcase_stack || 'python-fastapi')}) + private <code>${esc(ACTIVE.owner)}/${esc(scName)}-holdout</code> + 5 Issues, Clean/Blocked PRs &amp; Kanban cards</li>`;
+  }
   starters.forEach(r => {
     previewHtml += `<li><code>${esc(ACTIVE.owner)}/${esc(r.name)}</code> (Tier ${esc(r.tier)}, ${esc(r.visibility)}, template: ${esc(r.template)})`;
     if (r.create_holdout) previewHtml += ` + private <code>${esc(ACTIVE.owner)}/${esc(r.name)}-holdout</code> (Actions OFF)`;
@@ -1291,9 +1373,17 @@ function renderContext() {
   const bCVerify = document.getElementById('btnCoderVerify');
   const bCNext = document.getElementById('btnCoderNext');
 
-  const allowList = starters.map(r => `${ACTIVE.owner}/${r.name}`);
+  const allowList = [];
+  if (bp.enable_showcase_repo) {
+    allowList.push(`${ACTIVE.owner}/${bp.showcase_repo_name || 'df-role-model-demo'}`);
+  }
+  starters.forEach(r => {
+    const full = `${ACTIVE.owner}/${r.name}`;
+    if (!allowList.includes(full)) allowList.push(full);
+  });
   const denyList = [gateFull]
     .concat(bp.create_org_dot_github !== false && ACTIVE.account_type === 'organization' ? [`${ACTIVE.owner}/.github`] : [])
+    .concat(bp.enable_showcase_repo ? [`${ACTIVE.owner}/${bp.showcase_repo_name || 'df-role-model-demo'}-holdout`] : [])
     .concat(starters.filter(r => r.create_holdout).map(r => `${ACTIVE.owner}/${r.name}-holdout`));
   const noReposEl = document.getElementById('coderNoReposWarn');
   if (allowList.length === 0) {
@@ -1346,6 +1436,15 @@ function renderContext() {
       + `</div>`;
   };
 
+  if (bp.enable_showcase_repo) {
+    const scFull = `${ACTIVE.owner}/${bp.showcase_repo_name || 'df-role-model-demo'}`;
+    rowsHtml.push(makeFillRow(
+      'info',
+      `HOLDOUT_TOKEN → ${scFull}`,
+      `90-day Fine-Grained PAT (Contents: Read-only on ${scFull}-holdout ONLY) to activate live black-box holdout runs on the Showcase repo.`,
+      scFull, 'HOLDOUT_TOKEN', 'secret', '', 'Optional Secret'
+    ));
+  }
   starters.filter(r => r.create_holdout).forEach(r => {
     const full = `${ACTIVE.owner}/${r.name}`;
     rowsHtml.push(makeFillRow(
@@ -1433,6 +1532,8 @@ eval "$(./dark-factory token --company ${ACTIVE.slug} --repo ${sampleRepo} --exp
 git config credential.helper "!$(pwd)/dark-factory git-credential --company ${ACTIVE.slug}"`;
   if (!document.getElementById('mCentral').value) document.getElementById('mCentral').value = gateFull;
   if (!document.getElementById('mOwners').value) document.getElementById('mOwners').value = (bp.codeowners || []).join(' ');
+  renderShowcaseTour('bootstrapTourCard', st.showcase || null);
+  renderShowcaseTour('verifyTourCard', st.showcase || null);
 }
 
 function populateCompanies(selectSlug = null) {
@@ -1523,6 +1624,7 @@ async function runBootstrapOrg() {
     STATE.companies = data.companies;
     populateCompanies(ACTIVE.slug);
     renderStepsList('bootstrapOutput', data.steps || []);
+    renderShowcaseTour('bootstrapTourCard', data.showcase || null);
     const bOut = document.getElementById('bootstrapOutput');
     if (data.project_board && data.project_board.project_url && String(data.project_board.project_url).startsWith('https://')) {
       const linkHtml = `<div class="check-item pass"><strong>[✓]</strong><div><div><strong>GitHub Project v2 Board</strong></div><div class="tiny"><a class="link-btn" style="margin-top:4px;" href="${esc(data.project_board.project_url)}" target="_blank" rel="noopener">Open Project Board ↗</a></div></div></div>`;
@@ -1655,6 +1757,9 @@ async function runVerifyFleet() {
         `<div class="check-item pass"><strong>[✓]</strong><div><div><strong>GitHub Project v2 Board</strong></div><div class="tiny"><a class="link-btn" style="margin-top:4px;" href="${esc(data.project_url)}" target="_blank" rel="noopener">Open Project Board ↗</a></div></div></div>`
       );
     }
+    if (data.showcase) {
+      renderShowcaseTour('verifyTourCard', data.showcase);
+    }
     showBanner(data.passed ? 'Fleet verification passed!' : 'Fleet verification found issues to review.', data.passed ? 'ok' : 'warn');
   } catch (err) {
     showBanner(err.message, 'bad');
@@ -1708,6 +1813,10 @@ async function importBlueprintFile(input) {
     document.getElementById('bEnableProjectBoard').checked = bp.enable_project_board !== false;
     document.getElementById('bEnableMilestones').checked = bp.enable_milestones !== false;
     document.getElementById('bMaxPrLines').value = String(bp.max_pr_lines != null ? bp.max_pr_lines : 800);
+    document.getElementById('bEnableShowcase').checked = Boolean(bp.enable_showcase_repo);
+    document.getElementById('bShowcaseName').value = bp.showcase_repo_name || 'df-role-model-demo';
+    document.getElementById('bShowcaseStack').value = bp.showcase_stack || 'python-fastapi';
+    toggleShowcaseFields();
     onDeployProviderChange();
     STARTER_REPOS = bp.starter_repos || [];
     renderStarterRows();
@@ -1803,7 +1912,7 @@ function renderUninstallRepoRows() {
     tbody.innerHTML = '<tr><td colspan="5" class="tiny" style="padding:10px 4px;">No repositories found for this profile.</td></tr>';
     return;
   }
-  const roleColor = { 'platform-gates': 'warn', 'org-health': 'warn', holdout: 'deny', app: 'allow', other: 'allow' };
+  const roleColor = { showcase: 'info', 'platform-gates': 'warn', 'org-health': 'warn', holdout: 'deny', app: 'allow', other: 'allow' };
   tbody.innerHTML = UNINSTALL_REPOS.map((r, i) => `
     <tr>
       <td style="text-align:center;">
@@ -1820,6 +1929,30 @@ function renderUninstallRepoRows() {
       </td>
     </tr>
   `).join('');
+}
+
+function selectShowcaseForDelete() {
+  if (!ACTIVE) { showBanner('Select a company first.', 'warn'); return; }
+  const bp = ACTIVE.blueprint || {};
+  const scRepo = bp.showcase_repo_name ? `${ACTIVE.owner}/${bp.showcase_repo_name}`.toLowerCase() : '';
+  const scHoldout = scRepo ? `${scRepo}-holdout` : '';
+  UNINSTALL_MODE = 'selected';
+  document.getElementById('uModeSelected').classList.add('active');
+  document.getElementById('uModeFull').classList.remove('active');
+  document.getElementById('uDeleteLocalWrap').style.display = 'none';
+  let count = 0;
+  UNINSTALL_REPOS = UNINSTALL_REPOS.map(r => {
+    const rl = String(r.repo || '').toLowerCase();
+    const isDemo = r.role === 'showcase' || (scRepo && (rl === scRepo || rl === scHoldout));
+    if (isDemo) count += 1;
+    return { ...r, selected: isDemo, action: isDemo ? 'delete' : r.action };
+  });
+  renderUninstallRepoRows();
+  if (count > 0) {
+    showBanner(`Selected ${count} demo repo(s) for deletion — click Preview Uninstall Plan to review, then type the slug to confirm.`, 'warn');
+  } else {
+    showBanner('No Role-Model Showcase repo found in this profile.', 'info');
+  }
 }
 
 function getUninstallSelectionPayload() {

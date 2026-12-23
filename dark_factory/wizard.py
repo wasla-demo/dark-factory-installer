@@ -597,6 +597,8 @@ def make_handler(wizard_state: WizardState):
                             st["project_url"] = proj_board["project_url"]
                         if proj_board.get("project_number") is not None:
                             st["project_number"] = proj_board["project_number"]
+                    if isinstance(report.get("showcase"), dict):
+                        st["showcase"] = report["showcase"]
                     profile.bootstrap_state = st
                     wizard_state.store.save_profile(profile)
                     report["companies"] = wizard_state.serialize_companies()
@@ -763,17 +765,21 @@ def make_handler(wizard_state: WizardState):
                         )
                         if not scope_res["passed"]:
                             passed = False
-                        targets = (
-                            [
+                        targets: list[tuple[str, str | None]] = []
+                        if bp and bp.starter_repos:
+                            targets.extend(
                                 (
                                     f"{bp.org_name}/{s.name}",
                                     f"{bp.org_name}/{s.name}-holdout" if s.create_holdout else None,
                                 )
                                 for s in bp.starter_repos
-                            ]
-                            if bp and bp.starter_repos
-                            else [(r, None) for r in profile.repositories[:1]]
-                        )
+                            )
+                        if bp and bp.enable_showcase_repo:
+                            sc_full = f"{bp.org_name}/{bp.showcase_repo_name}"
+                            if sc_full.lower() not in {t[0].lower() for t in targets}:
+                                targets.append((sc_full, f"{sc_full}-holdout"))
+                        if not targets:
+                            targets = [(r, None) for r in profile.repositories[:1]]
                         for repo, holdout in targets:
                             pr = run_security_proof(
                                 company=slug,
@@ -802,11 +808,17 @@ def make_handler(wizard_state: WizardState):
                             profile.admin_installation_id,
                             api_base=wizard_state.api_base,
                         ).token
-                        audit_targets = (
-                            [(f"{bp.org_name}/{s.name}", s.tier) for s in bp.starter_repos]
-                            if bp and bp.starter_repos
-                            else [(r, "1") for r in profile.repositories]
-                        )
+                        audit_targets: list[tuple[str, str]] = []
+                        if bp and bp.starter_repos:
+                            audit_targets.extend(
+                                (f"{bp.org_name}/{s.name}", s.tier) for s in bp.starter_repos
+                            )
+                        if bp and bp.enable_showcase_repo:
+                            sc_full = f"{bp.org_name}/{bp.showcase_repo_name}"
+                            if sc_full.lower() not in {t[0].lower() for t in audit_targets}:
+                                audit_targets.append((sc_full, "1"))
+                        if not audit_targets:
+                            audit_targets = [(r, "1") for r in profile.repositories]
                         for repo, tier in audit_targets:
                             rep = audit_repository(
                                 repo=repo,
@@ -843,6 +855,7 @@ def make_handler(wizard_state: WizardState):
                             "proofs": proofs,
                             "org_posture": org_posture,
                             "project_url": (profile.bootstrap_state or {}).get("project_url"),
+                            "showcase": (profile.bootstrap_state or {}).get("showcase"),
                             "companies": wizard_state.serialize_companies(),
                             "next_step": compute_next_step(profile),
                         }
