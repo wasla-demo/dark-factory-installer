@@ -68,6 +68,8 @@ def _classify_repo_role(full_name: str, profile: CompanyProfile, bp: OrgBlueprin
         return "org-health"
     if lowered.endswith("-holdout") or lowered.endswith("_holdout"):
         return "holdout"
+    if bp and bp.enable_showcase_repo and lowered == f"{bp.org_name}/{bp.showcase_repo_name}".lower():
+        return "showcase"
     if bp and any(f"{bp.org_name}/{s.name}".lower() == lowered for s in bp.starter_repos):
         return "app"
     if lowered in {r.lower() for r in (profile.repositories or [])}:
@@ -475,6 +477,9 @@ def build_uninstall_preview(
             fallback_names.append(f"{bp.org_name}/{bp.central_gate_repo_name}")
             if bp.create_org_dot_github and bp.account_type == "organization":
                 fallback_names.append(f"{bp.org_name}/.github")
+            if bp.enable_showcase_repo:
+                fallback_names.append(f"{bp.org_name}/{bp.showcase_repo_name}")
+                fallback_names.append(f"{bp.org_name}/{bp.showcase_repo_name}-holdout")
             for s in bp.starter_repos:
                 fallback_names.append(f"{bp.org_name}/{s.name}")
                 if s.create_holdout:
@@ -490,7 +495,7 @@ def build_uninstall_preview(
 
     sel_set = {r.strip().lower() for r in (selected_repos or []) if r and r.strip()}
     del_set = {r.strip().lower() for r in (delete_repos or []) if r and r.strip()}
-    role_order = {"app": 0, "other": 1, "org-health": 2, "holdout": 3, "platform-gates": 4}
+    role_order = {"showcase": 0, "app": 1, "other": 2, "org-health": 3, "holdout": 4, "platform-gates": 5}
 
     repos_out: list[dict[str, Any]] = []
     for item in sorted(
@@ -780,6 +785,11 @@ def execute_uninstall(
             bp.starter_repos = [
                 s for s in bp.starter_repos if f"{bp.org_name}/{s.name}".lower() not in removed_lower
             ]
+            if bp.enable_showcase_repo and f"{bp.org_name}/{bp.showcase_repo_name}".lower() in removed_lower:
+                bp.enable_showcase_repo = False
+                st = dict(profile.bootstrap_state or {})
+                st.pop("showcase", None)
+                profile.bootstrap_state = st
             profile.blueprint = bp.to_dict()
         if profile.central_gate_repo and profile.central_gate_repo.lower() in removed_lower:
             st = dict(profile.bootstrap_state or {})

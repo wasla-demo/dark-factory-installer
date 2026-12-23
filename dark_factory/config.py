@@ -35,6 +35,7 @@ VALID_TEMPLATES = (
     "static-site-tier3",
 )
 VALID_STACKS = ("auto", "rust", "node", "nextjs", "nestjs", "python", "custom")
+VALID_SHOWCASE_STACKS = ("python-fastapi", "nestjs-api", "nextjs-app", "rust-axum")
 VALID_DEPLOY_PROVIDERS = (
     "none",
     "ssh-docker",
@@ -269,6 +270,23 @@ class OrgBlueprint:
     enable_project_board: bool = True
     project_board_title: str = "Engineering & AI Delivery"
     enable_milestones: bool = True
+    # Role-Model Showcase Repo (live mid-sprint demo; pre-checked in Wizard UI for new orgs).
+    enable_showcase_repo: bool = False
+    showcase_repo_name: str = "df-role-model-demo"
+    showcase_stack: str = "python-fastapi"
+
+    def showcase_spec(self) -> StarterRepoSpec | None:
+        if not self.enable_showcase_repo:
+            return None
+        return StarterRepoSpec(
+            name=self.showcase_repo_name,
+            tier="1",
+            visibility="public" if self.github_plan == "free" else "private",
+            create_holdout=True,
+            template=self.showcase_stack,
+            deploy_provider="none",
+            description="Dark Factory Role-Model Showcase — live mid-sprint demo repository",
+        )
 
     def validate(self) -> list[str]:
         """Validate blueprint fields (raising ValueError on errors) and return advisory warnings."""
@@ -387,6 +405,25 @@ class OrgBlueprint:
             raise ValueError("max_pr_lines must be >= 50.")
         if self.max_pr_files < 1:
             raise ValueError("max_pr_files must be >= 1.")
+        if self.enable_showcase_repo:
+            self.showcase_repo_name = validate_repo_name(self.showcase_repo_name)
+            self.showcase_stack = (self.showcase_stack or "python-fastapi").strip().lower()
+            if self.showcase_stack not in VALID_SHOWCASE_STACKS:
+                raise ValueError(
+                    f"Invalid showcase_stack {self.showcase_stack!r}; expected {VALID_SHOWCASE_STACKS}."
+                )
+            sc_lower = self.showcase_repo_name.lower()
+            if sc_lower in seen_names:
+                raise ValueError(
+                    f"Showcase repository name collides with another repo in blueprint: {self.showcase_repo_name!r}"
+                )
+            seen_names.add(sc_lower)
+            sc_holdout = f"{self.showcase_repo_name}-holdout"
+            if sc_holdout.lower() in seen_names:
+                raise ValueError(
+                    f"Showcase holdout repository name collides in blueprint: {sc_holdout!r}"
+                )
+            seen_names.add(sc_holdout.lower())
         return warnings
 
     def effective_deploy_provider(self, spec: StarterRepoSpec) -> str:
@@ -394,7 +431,7 @@ class OrgBlueprint:
         return self.deploy_provider if chosen == "inherit" else chosen
 
     def needs_secrets_step(self) -> bool:
-        if self.deploy_provider != "none" or self.coolify_url:
+        if self.deploy_provider != "none" or self.coolify_url or self.enable_showcase_repo:
             return True
         return any(
             s.create_holdout or self.effective_deploy_provider(s) != "none"
@@ -429,6 +466,9 @@ class OrgBlueprint:
             "enable_project_board": bool(self.enable_project_board),
             "project_board_title": (self.project_board_title or "Engineering & AI Delivery").strip(),
             "enable_milestones": bool(self.enable_milestones),
+            "enable_showcase_repo": bool(self.enable_showcase_repo),
+            "showcase_repo_name": self.showcase_repo_name,
+            "showcase_stack": self.showcase_stack,
         }
 
     @classmethod

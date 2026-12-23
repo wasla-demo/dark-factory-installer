@@ -21,6 +21,7 @@ from .github_app import FORBIDDEN_PERMISSIONS, GITHUB_API_BASE, GitHubAPIError, 
 from .onboard import build_scaffold_files, required_checks_for_tier
 from .projects import audit_org_security_posture, bootstrap_org_project_v2, sync_repo_milestones
 from .provision import provision_repository
+from .showcase import render_showcase_walkthrough, seed_showcase_repository
 
 PLATFORM_GATES_TEMPLATE_DIR = Path(__file__).parent / "templates" / "platform_gates"
 PLATFORM_GATES_REQUIRED_CHECKS: tuple[str, ...] = (
@@ -1197,6 +1198,7 @@ def bootstrap_starter_repo(
     central_gate_ref: str,
     token: str,
     project_url: str | None = None,
+    extra_files: dict[str, str] | None = None,
     api_base: str = GITHUB_API_BASE,
 ) -> dict[str, Any]:
     """Create, seed, optionally pair with private holdout, harden, and lock a starter repo."""
@@ -1239,6 +1241,8 @@ def bootstrap_starter_repo(
         max_pr_files=int(blueprint.max_pr_files),
         project_url=project_url,
     )
+    if extra_files:
+        files.update(extra_files)
     commit_sha, committed = commit_files_atomic(
         repo=full_repo,
         branch=branch,
@@ -1356,6 +1360,60 @@ def bootstrap_organization(
             }
         )
 
+    showcase_res: dict[str, Any] | None = None
+    showcase_seed: dict[str, Any] | None = None
+    showcase_spec = blueprint.showcase_spec()
+    if showcase_spec is not None:
+        walkthrough_md = render_showcase_walkthrough(
+            org=blueprint.org_name,
+            repo_name=showcase_spec.name,
+            stack=showcase_spec.template,
+            project_url=project_url,
+        )
+        showcase_res = bootstrap_starter_repo(
+            spec=showcase_spec,
+            blueprint=blueprint,
+            central_gate_ref=central_gate_ref,
+            token=token,
+            project_url=project_url,
+            extra_files={"WALKTHROUGH.md": walkthrough_md},
+            api_base=api_base,
+        )
+        repo_results.append(showcase_res)
+        if showcase_res.get("holdout"):
+            holdout_results.append(showcase_res["holdout"])
+        steps.append(
+            {
+                "id": f"showcase:{showcase_res['repo']}",
+                "title": f"Bootstrap Role-Model Showcase {showcase_res['repo']} (Tier 1, {showcase_spec.visibility})",
+                "status": "pass" if showcase_res["passed"] else "fail",
+                "detail": (
+                    f"{'Created' if showcase_res['created'] else 'Reused'} {showcase_res['repo']} @ {showcase_res['commit_sha'][:12]}"
+                    + (f" + private {showcase_res['holdout']['repo']}" if showcase_res.get("holdout") else "")
+                    + " (with WALKTHROUGH.md)."
+                ),
+            }
+        )
+        showcase_seed = seed_showcase_repository(
+            org=blueprint.org_name,
+            repo_name=showcase_spec.name,
+            stack=showcase_spec.template,
+            branch=showcase_res["branch"],
+            token=token,
+            project_id=(project_res or {}).get("project_id") if project_res else None,
+            project_url=project_url,
+            api_base=api_base,
+        )
+        seed_status = "pass" if showcase_seed["passed"] and not showcase_seed.get("warnings") else ("warn" if showcase_seed["passed"] else "fail")
+        steps.append(
+            {
+                "id": "showcase-seed",
+                "title": "Seed mid-sprint Issues, Clean/Blocked PRs & Kanban cards",
+                "status": seed_status,
+                "detail": str(showcase_seed.get("detail", "")),
+            }
+        )
+
     dot_github_res: dict[str, Any] | None = None
     if blueprint.account_type == "organization" and blueprint.create_org_dot_github:
         dot_github_res = bootstrap_org_dot_github(blueprint=blueprint, token=token, api_base=api_base)
@@ -1394,6 +1452,7 @@ def bootstrap_organization(
         "org_posture": org_posture,
         "repos": repo_results,
         "holdouts": holdout_results,
+        "showcase": showcase_seed,
         "warnings": warnings,
         "steps": steps,
     }
@@ -1437,16 +1496,17 @@ def verify_coder_scope(
             f"Forbidden permission(s) detected on AI Coder App: {', '.join(forbidden_detected)}"
         )
 
-    if blueprint and blueprint.starter_repos:
+    if blueprint and (blueprint.starter_repos or blueprint.enable_showcase_repo):
         selected_lower = {r.lower() for r in selected}
-        missing = [
-            f"{blueprint.org_name}/{s.name}"
-            for s in blueprint.starter_repos
-            if f"{blueprint.org_name}/{s.name}".lower() not in selected_lower
-        ]
+        expected_apps = [f"{blueprint.org_name}/{s.name}" for s in blueprint.starter_repos]
+        if blueprint.enable_showcase_repo:
+            sc_full = f"{blueprint.org_name}/{blueprint.showcase_repo_name}"
+            if sc_full.lower() not in {e.lower() for e in expected_apps}:
+                expected_apps.append(sc_full)
+        missing = [r for r in expected_apps if r.lower() not in selected_lower]
         if missing:
             warnings.append(
-                f"Starter repo(s) not yet granted to AI Coder App: {', '.join(missing)}"
+                f"App/showcase repo(s) not yet granted to AI Coder App: {', '.join(missing)}"
             )
 
     if not selected:

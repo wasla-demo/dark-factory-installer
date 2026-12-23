@@ -506,3 +506,148 @@ def audit_org_security_posture(
 
     passed = all(i["status"] != "fail" for i in items)
     return {"org": org, "passed": passed, "items": items}
+
+
+def fetch_project_v2_fields(
+    *,
+    project_id: str,
+    token: str,
+    api_base: str = GITHUB_API_BASE,
+) -> dict[str, dict[str, Any]]:
+    """Fetch single-select field IDs and option IDs for a GitHub Project v2 board."""
+    query = """
+    query($projectId: ID!) {
+      node(id: $projectId) {
+        ... on ProjectV2 {
+          fields(first: 30) {
+            nodes {
+              ... on ProjectV2SingleSelectField {
+                id
+                name
+                options {
+                  id
+                  name
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    """
+    data = _graphql_request(
+        query=query,
+        variables={"projectId": project_id},
+        token=token,
+        api_base=api_base,
+    )
+    node = data.get("node") or {}
+    nodes = ((node.get("fields") or {}).get("nodes") or [])
+    fields_map: dict[str, dict[str, Any]] = {}
+    for f in nodes:
+        if not isinstance(f, dict) or not f.get("id") or not f.get("name"):
+            continue
+        options = {
+            str(opt.get("name", "")).strip().lower(): str(opt["id"])
+            for opt in (f.get("options") or [])
+            if isinstance(opt, dict) and opt.get("id") and opt.get("name")
+        }
+        fields_map[str(f["name"]).strip().lower()] = {
+            "id": str(f["id"]),
+            "options": options,
+        }
+    return fields_map
+
+
+def add_item_to_project_v2(
+    *,
+    project_id: str,
+    content_node_id: str,
+    token: str,
+    fields_map: dict[str, dict[str, Any]] | None = None,
+    status: str | None = None,
+    priority: str | None = None,
+    owner_type: str | None = None,
+    api_base: str = GITHUB_API_BASE,
+) -> dict[str, Any]:
+    """Idempotently add an Issue or PR node to a Project v2 board and set single-select fields."""
+    if not project_id or not content_node_id:
+        return {"status": "warn", "item_id": None, "detail": "Missing project_id or content_node_id."}
+
+    add_mut = """
+    mutation($projectId: ID!, $contentId: ID!) {
+      addProjectV2ItemById(input: { projectId: $projectId, contentId: $contentId }) {
+        item {
+          id
+        }
+      }
+    }
+    """
+    update_mut = """
+    mutation($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
+      updateProjectV2ItemFieldValue(input: {
+        projectId: $projectId,
+        itemId: $itemId,
+        fieldId: $fieldId,
+        value: { singleSelectOptionId: $optionId }
+      }) {
+        projectV2Item {
+          id
+        }
+      }
+    }
+    """
+    try:
+        cdata = _graphql_request(
+            query=add_mut,
+            variables={"projectId": project_id, "contentId": content_node_id},
+            token=token,
+            api_base=api_base,
+        )
+        item = ((cdata.get("addProjectV2ItemById") or {}).get("item")) or {}
+        item_id = item.get("id")
+        if not item_id:
+            return {"status": "warn", "item_id": None, "detail": "GitHub did not return a Project v2 item ID."}
+
+        updated: list[str] = []
+        fmap = fields_map or {}
+        for field_key, desired_val in (
+            ("status", status),
+            ("priority", priority),
+            ("owner type", owner_type),
+        ):
+            if not desired_val:
+                continue
+            finfo = fmap.get(field_key)
+            if not finfo:
+                continue
+            opt_id = (finfo.get("options") or {}).get(desired_val.strip().lower())
+            if not opt_id:
+                continue
+            try:
+                _graphql_request(
+                    query=update_mut,
+                    variables={
+                        "projectId": project_id,
+                        "itemId": item_id,
+                        "fieldId": finfo["id"],
+                        "optionId": opt_id,
+                    },
+                    token=token,
+                    api_base=api_base,
+                )
+                updated.append(f"{field_key}={desired_val}")
+            except GitHubAPIError:
+                pass
+        return {
+            "status": "pass",
+            "item_id": item_id,
+            "updated": updated,
+            "detail": f"Added item to Project v2" + (f" ({', '.join(updated)})." if updated else "."),
+        }
+    except GitHubAPIError as exc:
+        return {
+            "status": "warn",
+            "item_id": None,
+            "detail": f"Could not place item on Project v2 board (HTTP {exc.status}: {exc.message}).",
+        }
