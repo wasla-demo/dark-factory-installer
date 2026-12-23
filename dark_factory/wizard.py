@@ -41,6 +41,7 @@ from .github_app import (
     manifest_registration_url,
     mint_installation_token,
 )
+from .migrate import diagnose_repo_migration, migrate_repository
 from .onboard import (
     TIERS,
     audit_repository,
@@ -523,6 +524,61 @@ def make_handler(wizard_state: WizardState):
                     self._send_json({"error": "Bootstrap job not found."}, status=404)
                     return
                 self._send_json(job)
+                return
+
+            if parsed.path == "/api/org/repos/diagnose":
+                slug_raw = (qs.get("company") or [""])[0]
+                repo = (qs.get("repo") or [""])[0].strip()
+                if not slug_raw or not repo:
+                    self._send_json(
+                        {"error": "company and repo query parameters are required"}, status=400
+                    )
+                    return
+                try:
+                    slug = validate_slug(slug_raw)
+                    profile = wizard_state.store.load_profile(slug)
+                    admin_key, key_loc = wizard_state.store.resolve_admin_key_path(slug)
+                    if key_loc == "sealed_unreadable":
+                        raise ValueError(
+                            f"Owner Provisioner key is sealed under {wizard_state.store.sealed_admin_key_path(slug)}."
+                        )
+                    if not profile.admin_app_id or admin_key is None:
+                        raise ValueError(
+                            f"Company {slug!r} has no Owner Provisioner App yet. Complete Step 2 first."
+                        )
+                    if not profile.admin_installation_id:
+                        profile = wizard_state.sync_admin_installation(slug)
+                    if not profile.admin_installation_id:
+                        raise ValueError("Owner Provisioner App is not installed yet.")
+                    minted = mint_installation_token(
+                        profile.admin_app_id,
+                        admin_key,
+                        profile.admin_installation_id,
+                        repositories=[repo],
+                        api_base=wizard_state.api_base,
+                    )
+                    diag = diagnose_repo_migration(
+                        repo=repo,
+                        profile=profile,
+                        token=minted.token,
+                        api_base=wizard_state.api_base,
+                    )
+                    diag.pop("_raw_workflows", None)
+                    diag["coder_manage_url"] = (
+                        WizardState._manage_installation_url(
+                            profile.owner, profile.account_type, profile.installation_id
+                        )
+                        or (
+                            f"https://github.com/apps/{profile.app_slug}/installations/new"
+                            if profile.app_slug
+                            else None
+                        )
+                    )
+                    self._send_json(diag)
+                except GitHubAPIError as exc:
+                    self._send_json({"error": str(exc)}, status=exc.status)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
                 return
 
             if parsed.path == "/api/org/repos":
@@ -1245,6 +1301,73 @@ def make_handler(wizard_state: WizardState):
                     profile.last_audit_at = report.audited_at
                     wizard_state.store.save_profile(profile)
                     self._send_json(report.to_dict())
+                except GitHubAPIError as exc:
+                    self._send_json({"error": str(exc)}, status=exc.status)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/org/repos/migrate":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    repo = str(body.get("repo", "")).strip()
+                    tier_raw = str(body.get("tier", "")).strip() or None
+                    create_holdout = bool(body.get("create_holdout", False))
+                    keep_custom = bool(body.get("keep_custom_workflows", True))
+                    include_quality_ci = bool(body.get("include_quality_ci", True))
+                    sync_labels_flag = bool(body.get("sync_labels", True))
+                    overwrite_files = bool(body.get("overwrite_files", False))
+                    dry_run = bool(body.get("dry_run", False))
+                    if "/" not in repo:
+                        raise ValueError("repo must be in owner/name format.")
+
+                    profile = wizard_state.store.load_profile(slug)
+                    admin_key, key_loc = wizard_state.store.resolve_admin_key_path(slug)
+                    if key_loc == "sealed_unreadable":
+                        raise ValueError(
+                            f"Owner Provisioner key is sealed under {wizard_state.store.sealed_admin_key_path(slug)}."
+                        )
+                    if not profile.admin_app_id or admin_key is None:
+                        raise ValueError(
+                            f"Company {slug!r} has no Owner Provisioner App yet. Complete Step 2 first."
+                        )
+                    if not profile.admin_installation_id:
+                        profile = wizard_state.sync_admin_installation(slug)
+                    if not profile.admin_installation_id:
+                        raise ValueError("Owner Provisioner App is not installed yet.")
+
+                    mint_repos = None if create_holdout else [repo]
+                    minted = mint_installation_token(
+                        profile.admin_app_id,
+                        admin_key,
+                        profile.admin_installation_id,
+                        repositories=mint_repos,
+                        api_base=wizard_state.api_base,
+                    )
+                    result = migrate_repository(
+                        repo=repo,
+                        profile=profile,
+                        token=minted.token,
+                        tier=tier_raw,
+                        create_holdout=create_holdout,
+                        keep_custom_workflows=keep_custom,
+                        include_quality_ci=include_quality_ci,
+                        sync_labels=sync_labels_flag,
+                        overwrite_files=overwrite_files,
+                        dry_run=dry_run,
+                        api_base=wizard_state.api_base,
+                    )
+                    result["coder_manage_url"] = (
+                        WizardState._manage_installation_url(
+                            profile.owner, profile.account_type, profile.installation_id
+                        )
+                        or (
+                            f"https://github.com/apps/{profile.app_slug}/installations/new"
+                            if profile.app_slug
+                            else None
+                        )
+                    )
+                    self._send_json(result)
                 except GitHubAPIError as exc:
                     self._send_json({"error": str(exc)}, status=exc.status)
                 except Exception as exc:
