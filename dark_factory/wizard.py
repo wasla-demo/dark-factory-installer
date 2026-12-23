@@ -74,7 +74,133 @@ class WizardState:
         self.csrf_token = secrets.token_urlsafe(24)
         self._lock = threading.Lock()
         self.pending_manifests: dict[str, dict[str, str]] = {}
+        self.bootstrap_jobs: dict[str, dict[str, Any]] = {}
         self.last_company: str | None = None
+
+    def create_bootstrap_job(self, slug: str) -> str:
+        job_id = secrets.token_urlsafe(12)
+        with self._lock:
+            # Cap stored job history cleanly
+            if len(self.bootstrap_jobs) >= 20:
+                oldest = next(iter(self.bootstrap_jobs))
+                self.bootstrap_jobs.pop(oldest, None)
+            self.bootstrap_jobs[job_id] = {
+                "job_id": job_id,
+                "company": slug,
+                "status": "running",
+                "pct": 2,
+                "stage": "starting",
+                "current_step": "Preparing Owner Provisioner token...",
+                "events": [],
+                "report": None,
+                "error": None,
+            }
+        return job_id
+
+    def update_bootstrap_job(self, job_id: str, *, stage: str, message: str, pct: int) -> None:
+        with self._lock:
+            job = self.bootstrap_jobs.get(job_id)
+            if not job:
+                return
+            job["stage"] = stage
+            job["current_step"] = message
+            job["pct"] = max(int(job.get("pct", 0)), max(0, min(100, int(pct))))
+            events = job["events"]
+            if not events or events[-1].get("message") != message:
+                events.append({"stage": stage, "message": message, "pct": job["pct"]})
+
+    def finish_bootstrap_job(
+        self, job_id: str, *, report: dict[str, Any] | None = None, error: str | None = None
+    ) -> None:
+        with self._lock:
+            job = self.bootstrap_jobs.get(job_id)
+            if not job:
+                return
+            if error:
+                job["status"] = "error"
+                job["error"] = error
+                job["current_step"] = f"Failed: {error}"
+                job["events"].append({"stage": "error", "message": error, "pct": job["pct"]})
+            else:
+                job["status"] = "done"
+                job["pct"] = 100
+                job["stage"] = "done"
+                job["current_step"] = "Organization bootstrap complete!"
+                job["report"] = report
+
+    def get_bootstrap_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self.bootstrap_jobs.get(job_id)
+            if not job:
+                return None
+            return {
+                "job_id": job["job_id"],
+                "company": job["company"],
+                "status": job["status"],
+                "pct": job["pct"],
+                "stage": job["stage"],
+                "current_step": job["current_step"],
+                "events": list(job["events"]),
+                "report": job["report"],
+                "error": job["error"],
+            }
+
+    def run_bootstrap_for_company(
+        self, slug: str, *, progress_cb: Any = None
+    ) -> dict[str, Any]:
+        profile = self.store.load_profile(slug)
+        if not profile.blueprint:
+            raise ValueError("Save an Organization Blueprint in Step 1 first.")
+        bp = OrgBlueprint.from_dict(profile.blueprint)
+        bp.validate()
+        admin_key, key_loc = self.store.resolve_admin_key_path(slug)
+        if key_loc == "sealed_unreadable":
+            raise ValueError(
+                f"Owner Provisioner key is sealed under {self.store.sealed_admin_key_path(slug)}. "
+                f"Run `sudo ./dark-factory bootstrap-org --company {slug}` in your terminal."
+            )
+        if not profile.admin_app_id or admin_key is None:
+            raise ValueError(
+                f"Company {slug!r} has no Owner Provisioner App yet. Complete Step 2 first."
+            )
+        if not profile.admin_installation_id:
+            profile = self.sync_admin_installation(slug)
+        if not profile.admin_installation_id:
+            raise ValueError("Owner Provisioner App is not installed yet.")
+
+        minted = mint_installation_token(
+            profile.admin_app_id,
+            admin_key,
+            profile.admin_installation_id,
+            api_base=self.api_base,
+        )
+        report = bootstrap_organization(
+            blueprint=bp,
+            token=minted.token,
+            api_base=self.api_base,
+            progress_cb=progress_cb,
+        )
+        profile.central_gate_repo = report["central_gate_repo"]
+        profile.central_gate_ref = report["central_gate_ref"]
+        profile.admin_repository_selection = minted.repository_selection
+        st = dict(profile.bootstrap_state or {})
+        st["platform_gates_bootstrapped"] = bool(report["platform_gates"]["passed"])
+        st["starter_repos_bootstrapped"] = bool(
+            all(r["passed"] for r in report["repos"])
+        )
+        proj_board = report.get("project_board") or {}
+        if proj_board.get("status") == "pass" and proj_board.get("project_id"):
+            if proj_board.get("project_url"):
+                st["project_url"] = proj_board["project_url"]
+            if proj_board.get("project_number") is not None:
+                st["project_number"] = proj_board["project_number"]
+        if isinstance(report.get("showcase"), dict):
+            st["showcase"] = report["showcase"]
+        profile.bootstrap_state = st
+        self.store.save_profile(profile)
+        report["companies"] = self.serialize_companies()
+        report["next_step"] = compute_next_step(profile)
+        return report
 
     @property
     def base_url(self) -> str:
@@ -375,6 +501,15 @@ def make_handler(wizard_state: WizardState):
                     self._send_json({"error": str(exc)}, status=400)
                 return
 
+            if parsed.path == "/api/bootstrap-org/status":
+                job_id = (qs.get("job") or [""])[0].strip()
+                job = wizard_state.get_bootstrap_job(job_id)
+                if not job:
+                    self._send_json({"error": "Bootstrap job not found."}, status=404)
+                    return
+                self._send_json(job)
+                return
+
             if parsed.path == "/api/secrets/status":
                 self._send_json(check_gh_auth())
                 return
@@ -573,61 +708,37 @@ def make_handler(wizard_state: WizardState):
                     self._send_json({"error": str(exc)}, status=400)
                 return
 
-            if parsed.path == "/api/bootstrap-org":
+            if parsed.path == "/api/bootstrap-org/start":
                 try:
                     slug = validate_slug(str(body.get("company", "")))
+                    # Fail fast before spawning a thread if Blueprint or App is missing
                     profile = wizard_state.store.load_profile(slug)
                     if not profile.blueprint:
                         raise ValueError("Save an Organization Blueprint in Step 1 first.")
-                    bp = OrgBlueprint.from_dict(profile.blueprint)
-                    bp.validate()
-                    admin_key, key_loc = wizard_state.store.resolve_admin_key_path(slug)
-                    if key_loc == "sealed_unreadable":
-                        raise ValueError(
-                            f"Owner Provisioner key is sealed under {wizard_state.store.sealed_admin_key_path(slug)}. "
-                            f"Run `sudo ./dark-factory bootstrap-org --company {slug}` in your terminal."
-                        )
-                    if not profile.admin_app_id or admin_key is None:
-                        raise ValueError(
-                            f"Company {slug!r} has no Owner Provisioner App yet. Complete Step 2 first."
-                        )
-                    if not profile.admin_installation_id:
-                        profile = wizard_state.sync_admin_installation(slug)
-                    if not profile.admin_installation_id:
-                        raise ValueError("Owner Provisioner App is not installed yet.")
+                    job_id = wizard_state.create_bootstrap_job(slug)
 
-                    # Mint org-wide token (no repositories filter) so POST /orgs/{org}/repos works.
-                    minted = mint_installation_token(
-                        profile.admin_app_id,
-                        admin_key,
-                        profile.admin_installation_id,
-                        api_base=wizard_state.api_base,
-                    )
-                    report = bootstrap_organization(
-                        blueprint=bp,
-                        token=minted.token,
-                        api_base=wizard_state.api_base,
-                    )
-                    profile.central_gate_repo = report["central_gate_repo"]
-                    profile.central_gate_ref = report["central_gate_ref"]
-                    profile.admin_repository_selection = minted.repository_selection
-                    st = dict(profile.bootstrap_state or {})
-                    st["platform_gates_bootstrapped"] = bool(report["platform_gates"]["passed"])
-                    st["starter_repos_bootstrapped"] = bool(
-                        all(r["passed"] for r in report["repos"])
-                    )
-                    proj_board = report.get("project_board") or {}
-                    if proj_board.get("status") == "pass" and proj_board.get("project_id"):
-                        if proj_board.get("project_url"):
-                            st["project_url"] = proj_board["project_url"]
-                        if proj_board.get("project_number") is not None:
-                            st["project_number"] = proj_board["project_number"]
-                    if isinstance(report.get("showcase"), dict):
-                        st["showcase"] = report["showcase"]
-                    profile.bootstrap_state = st
-                    wizard_state.store.save_profile(profile)
-                    report["companies"] = wizard_state.serialize_companies()
-                    report["next_step"] = compute_next_step(profile)
+                    def _worker() -> None:
+                        try:
+                            report = wizard_state.run_bootstrap_for_company(
+                                slug,
+                                progress_cb=lambda stage, msg, pct: wizard_state.update_bootstrap_job(
+                                    job_id, stage=stage, message=msg, pct=pct
+                                ),
+                            )
+                            wizard_state.finish_bootstrap_job(job_id, report=report)
+                        except Exception as exc:
+                            wizard_state.finish_bootstrap_job(job_id, error=str(exc))
+
+                    threading.Thread(target=_worker, daemon=True).start()
+                    self._send_json({"job_id": job_id, "status": "running"})
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/bootstrap-org":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    report = wizard_state.run_bootstrap_for_company(slug)
                     self._send_json(report)
                 except GitHubAPIError as exc:
                     self._send_json({"error": str(exc)}, status=exc.status)
