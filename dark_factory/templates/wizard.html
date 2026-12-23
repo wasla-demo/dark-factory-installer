@@ -648,7 +648,7 @@
           <div id="ghAuthDetail" class="tiny" style="margin:6px 0 10px;"></div>
           <div class="grid-2">
             <div>
-              <label for="sRepo">Target Repo (owner/repo)</label>
+              <label id="sRepoLabel" for="sRepo">Target Repo (owner/repo)</label>
               <input id="sRepo" placeholder="org/app-name" />
             </div>
             <div>
@@ -657,14 +657,22 @@
             </div>
             <div>
               <label for="sKind">Type</label>
-              <select id="sKind">
-                <option value="secret" selected>Actions Secret (stdin only)</option>
-                <option value="variable">Actions Variable (non-secret)</option>
+              <select id="sKind" onchange="onSecretKindChange()">
+                <option value="secret" selected>Repo Actions Secret (stdin only)</option>
+                <option value="org_secret">Organization Actions Secret (all repos — paste once)</option>
+                <option value="variable">Repo Actions Variable (non-secret)</option>
               </select>
             </div>
-            <div>
+            <div id="sEnvWrap">
               <label for="sEnv">Environment (optional, e.g. production)</label>
               <input id="sEnv" placeholder="leave empty for repo-level" />
+            </div>
+            <div id="sOrgVisWrap" style="display:none;">
+              <label for="sOrgVis">Org Secret Visibility</label>
+              <select id="sOrgVis">
+                <option value="all" selected>All repositories (Public + Private)</option>
+                <option value="private">Private repositories only</option>
+              </select>
             </div>
           </div>
           <div style="margin-top:10px;">
@@ -1768,29 +1776,55 @@ function renderContext() {
   const orgProvider = (bp.deploy_provider && bp.deploy_provider !== 'none') ? bp.deploy_provider : (bp.coolify_url ? 'coolify' : 'none');
   const deployEnv = bp.deploy_environment || 'production';
   const rowsHtml = [];
-  const makeFillRow = (st, title, detail, repo, name, kind, envName, badgeText) => {
+  const makeFillRow = (st, title, detail, repo, name, kind, envName, badgeText, extraLinks = [], vis = 'all') => {
     const icon = st === 'pass' ? '✓' : 'i';
+    const linksHtml = (extraLinks || []).map(lk =>
+      `<a class="link-btn" style="padding:4px 9px;font-size:11.5px;" href="${esc(lk.url)}" target="_blank" rel="noopener">${esc(lk.label)} ↗</a>`
+    ).join('');
     const btn = (repo && name)
-      ? `<button type="button" class="secondary sm" style="flex-shrink:0;" data-repo="${esc(repo)}" data-name="${esc(name)}" data-kind="${esc(kind)}" data-env="${esc(envName || '')}" onclick="fillSecretForm(this)">Fill Form</button>`
+      ? `<button type="button" class="secondary sm" style="flex-shrink:0;" data-repo="${esc(repo)}" data-name="${esc(name)}" data-kind="${esc(kind)}" data-env="${esc(envName || '')}" data-vis="${esc(vis || 'all')}" onclick="fillSecretForm(this)">Fill Form</button>`
       : '';
     const tag = badgeText ? ` <span class="badge info" style="margin-left:6px;font-size:10px;">${esc(badgeText)}</span>` : '';
-    return `<div class="check-item ${esc(st)}" style="align-items:center;justify-content:space-between;gap:10px;">`
-      + `<div style="display:flex;gap:8px;align-items:flex-start;"><strong>[${icon}]</strong><div><div><strong>${esc(title)}</strong>${tag}</div><div class="tiny">${esc(detail)}</div></div></div>`
-      + btn
+    const actionsHtml = (linksHtml || btn)
+      ? `<div class="actions" style="gap:6px;flex-shrink:0;justify-content:flex-end;">${linksHtml}${btn}</div>`
+      : '';
+    return `<div class="check-item ${esc(st)}" style="align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">`
+      + `<div style="display:flex;gap:8px;align-items:flex-start;flex:1;min-width:240px;"><strong>[${icon}]</strong><div><div><strong>${esc(title)}</strong>${tag}</div><div class="tiny">${esc(detail)}</div></div></div>`
+      + actionsHtml
       + `</div>`;
   };
 
   if (bp.central_gate_visibility === 'private') {
     const gateRepoFull = `${ACTIVE.owner}/${bp.central_gate_repo_name || 'platform-gates'}`;
-    const targetRepos = allowList.length ? allowList : [`${ACTIVE.owner}/<your-app>`];
-    targetRepos.forEach(full => {
+    const patUrl = 'https://github.com/settings/personal-access-tokens/new';
+    const gateSettingsUrl = `https://github.com/${encodeURIComponent(ACTIVE.owner)}/${encodeURIComponent(bp.central_gate_repo_name || 'platform-gates')}/settings`;
+    if (ACTIVE.account_type === 'organization') {
       rowsHtml.push(makeFillRow(
         'info',
-        `GATES_READ_TOKEN → ${full}`,
-        `Required because ${gateRepoFull} is private: 90-day Fine-Grained PAT (Contents: Read-only on ${gateRepoFull} ONLY) so security-gate & pr-governance can check out engine scripts.`,
-        full, 'GATES_READ_TOKEN', 'secret', '', 'Required Secret'
+        `GATES_READ_TOKEN → Org ${ACTIVE.owner} (Paste Once)`,
+        `Set ONCE at the org level for all repos because ${gateRepoFull} is private: 90-day Fine-Grained PAT (Contents: Read-only on ${gateRepoFull} ONLY). Or make ${gateRepoFull} Public for zero tokens forever.`,
+        ACTIVE.owner, 'GATES_READ_TOKEN', 'org_secret', '', 'Org Secret (Once)',
+        [
+          { label: 'Create Read-Only PAT', url: patUrl },
+          { label: 'Make platform-gates Public', url: gateSettingsUrl },
+        ],
+        'all'
       ));
-    });
+    } else {
+      const targetRepos = allowList.length ? allowList : [`${ACTIVE.owner}/<your-app>`];
+      targetRepos.forEach(full => {
+        rowsHtml.push(makeFillRow(
+          'info',
+          `GATES_READ_TOKEN → ${full}`,
+          `Required because ${gateRepoFull} is private: 90-day Fine-Grained PAT (Contents: Read-only on ${gateRepoFull} ONLY) so security-gate & pr-governance can check out engine scripts.`,
+          full, 'GATES_READ_TOKEN', 'secret', '', 'Required Secret',
+          [
+            { label: 'Create Read-Only PAT', url: patUrl },
+            { label: 'Make platform-gates Public', url: gateSettingsUrl },
+          ]
+        ));
+      });
+    }
   }
   if (bp.enable_showcase_repo) {
     const scFull = `${ACTIVE.owner}/${bp.showcase_repo_name || 'df-role-model-demo'}`;
@@ -1798,7 +1832,8 @@ function renderContext() {
       'info',
       `HOLDOUT_TOKEN → ${scFull}`,
       `90-day Fine-Grained PAT (Contents: Read-only on ${scFull}-holdout ONLY) to activate live black-box holdout runs on the Showcase repo.`,
-      scFull, 'HOLDOUT_TOKEN', 'secret', '', 'Optional Secret'
+      scFull, 'HOLDOUT_TOKEN', 'secret', '', 'Optional Secret',
+      [{ label: 'Create PAT', url: 'https://github.com/settings/personal-access-tokens/new' }]
     ));
   }
   starters.filter(r => r.create_holdout).forEach(r => {
@@ -1807,7 +1842,8 @@ function renderContext() {
       'info',
       `HOLDOUT_TOKEN → ${full}`,
       `90-day Fine-Grained PAT (Contents: Read-only on ${full}-holdout ONLY).`,
-      full, 'HOLDOUT_TOKEN', 'secret', '', 'Repo Secret'
+      full, 'HOLDOUT_TOKEN', 'secret', '', 'Repo Secret',
+      [{ label: 'Create PAT', url: 'https://github.com/settings/personal-access-tokens/new' }]
     ));
   });
 
@@ -2077,11 +2113,33 @@ async function verifyCoderScopeUI() {
   }
 }
 
+function onSecretKindChange() {
+  const kind = document.getElementById('sKind').value;
+  const isOrg = kind === 'org_secret';
+  const lbl = document.getElementById('sRepoLabel');
+  const repoEl = document.getElementById('sRepo');
+  const envWrap = document.getElementById('sEnvWrap');
+  const visWrap = document.getElementById('sOrgVisWrap');
+  if (lbl) lbl.textContent = isOrg ? 'Target GitHub Organization' : 'Target Repo (owner/repo)';
+  if (repoEl) {
+    repoEl.placeholder = isOrg ? 'org-name' : 'org/app-name';
+    if (isOrg && ACTIVE && (!repoEl.value.trim() || repoEl.value.includes('/'))) {
+      repoEl.value = ACTIVE.owner;
+    }
+  }
+  if (envWrap) envWrap.style.display = isOrg ? 'none' : '';
+  if (visWrap) visWrap.style.display = isOrg ? '' : 'none';
+}
+
 function fillSecretForm(btn) {
+  document.getElementById('sKind').value = btn.dataset.kind || 'secret';
+  onSecretKindChange();
   document.getElementById('sRepo').value = btn.dataset.repo || '';
   document.getElementById('sName').value = btn.dataset.name || '';
-  document.getElementById('sKind').value = btn.dataset.kind || 'secret';
   document.getElementById('sEnv').value = btn.dataset.env || '';
+  if (btn.dataset.vis && document.getElementById('sOrgVis')) {
+    document.getElementById('sOrgVis').value = btn.dataset.vis;
+  }
   const valEl = document.getElementById('sValue');
   valEl.value = '';
   valEl.focus();
@@ -2103,12 +2161,17 @@ async function pushSecretUI() {
   clearBanner();
   if (!ACTIVE) return;
   const valEl = document.getElementById('sValue');
+  const kind = document.getElementById('sKind').value;
+  const targetVal = document.getElementById('sRepo').value.trim();
   const payload = {
     company: ACTIVE.slug,
-    repo: document.getElementById('sRepo').value.trim(),
+    scope: kind === 'org_secret' ? 'org' : 'repo',
+    org: kind === 'org_secret' ? (targetVal || ACTIVE.owner) : '',
+    repo: kind === 'org_secret' ? '' : targetVal,
     name: document.getElementById('sName').value.trim(),
-    kind: document.getElementById('sKind').value,
-    env_name: document.getElementById('sEnv').value.trim(),
+    kind,
+    visibility: kind === 'org_secret' ? (document.getElementById('sOrgVis').value || 'all') : 'all',
+    env_name: kind === 'org_secret' ? '' : document.getElementById('sEnv').value.trim(),
     value: valEl.value,
   };
   valEl.value = '';

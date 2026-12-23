@@ -66,6 +66,7 @@ from .secrets_helper import (
     discover_org_profile,
     discover_org_reviewers,
     discover_user_organizations,
+    push_org_secret,
     push_repo_secret,
     push_repo_variable,
 )
@@ -921,12 +922,19 @@ def make_handler(wizard_state: WizardState):
                             }
                         )
                         return
+                    scope = str(body.get("scope", "repo")).strip().lower()
                     kind = str(body.get("kind", "secret")).strip().lower()
                     repo = str(body.get("repo", "")).strip()
                     name = str(body.get("name", "")).strip()
                     value = str(body.get("value", ""))
                     env_name = str(body.get("env_name", "")).strip() or None
-                    if kind == "variable":
+                    if scope == "org" or kind == "org_secret":
+                        org = str(body.get("org") or profile.owner).strip()
+                        visibility = str(body.get("visibility") or "all").strip().lower()
+                        ok, detail = push_org_secret(
+                            org=org, name=name, value=value, visibility=visibility
+                        )
+                    elif kind == "variable":
                         ok, detail = push_repo_variable(
                             repo=repo, name=name, value=value, env_name=env_name
                         )

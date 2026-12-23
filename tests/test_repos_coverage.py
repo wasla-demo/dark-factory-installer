@@ -539,6 +539,74 @@ class TestWizardOrgReposEndpoints(unittest.TestCase):
         self.assertIn(".github/workflows/pr-governance.yml", captured_prov["extra_scaffold_files"])
         self.assertIn(".github/workflows/project-sync.yml", captured_prov["extra_scaffold_files"])
 
+    def test_push_org_secret_stdin_validation_and_wizard_endpoint(self) -> None:
+        from dark_factory.secrets_helper import push_org_secret
+
+        with self.assertRaises(ValueError):
+            push_org_secret(org="bad/org", name="GATES_READ_TOKEN", value="secret")
+        with self.assertRaises(ValueError):
+            push_org_secret(org="acme", name="GATES_READ_TOKEN", value="secret", visibility="selected")
+
+        proc_ok = mock.Mock(returncode=0, stdout="", stderr="")
+        with (
+            mock.patch("dark_factory.secrets_helper.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch("dark_factory.secrets_helper.subprocess.run", return_value=proc_ok) as run_mock,
+        ):
+            ok, msg = push_org_secret(
+                org="acme",
+                name="GATES_READ_TOKEN",
+                value="ghp_super_secret_value",
+                visibility="all",
+            )
+        self.assertTrue(ok)
+        self.assertIn("acme", msg)
+        called_cmd = run_mock.call_args.args[0]
+        self.assertEqual(
+            called_cmd,
+            ["gh", "secret", "set", "GATES_READ_TOKEN", "--org", "acme", "--visibility", "all"],
+        )
+        self.assertNotIn("ghp_super_secret_value", called_cmd)
+        self.assertEqual(run_mock.call_args.kwargs["input"], "ghp_super_secret_value")
+
+        proc_fail = mock.Mock(returncode=1, stdout="", stderr="403 failed with ghp_super_secret_value")
+        with (
+            mock.patch("dark_factory.secrets_helper.shutil.which", return_value="/usr/bin/gh"),
+            mock.patch("dark_factory.secrets_helper.check_gh_auth", return_value={"installed": True, "authenticated": True, "accounts": ["one"]}),
+            mock.patch("dark_factory.secrets_helper.subprocess.run", return_value=proc_fail),
+        ):
+            ok_fail, err_msg = push_org_secret(
+                org="acme",
+                name="GATES_READ_TOKEN",
+                value="ghp_super_secret_value",
+                visibility="private",
+            )
+        self.assertFalse(ok_fail)
+        self.assertNotIn("ghp_super_secret_value", err_msg)
+        self.assertIn("[REDACTED]", err_msg)
+
+        self._seed_company_with_admin()
+        with mock.patch(
+            "dark_factory.wizard.push_org_secret",
+            return_value=(True, "Updated org secret GATES_READ_TOKEN on acme (visibility: all)."),
+        ) as push_mock:
+            st, body = self._post(
+                "/api/secrets/push",
+                {
+                    "company": "acme",
+                    "scope": "org",
+                    "kind": "org_secret",
+                    "org": "acme",
+                    "name": "GATES_READ_TOKEN",
+                    "visibility": "all",
+                    "value": "dummy_pat",
+                },
+            )
+        self.assertEqual(st, 200, body)
+        self.assertTrue(body["passed"])
+        push_mock.assert_called_once_with(
+            org="acme", name="GATES_READ_TOKEN", value="dummy_pat", visibility="all"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
