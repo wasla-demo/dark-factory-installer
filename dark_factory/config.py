@@ -322,6 +322,12 @@ class OrgBlueprint:
                 f"GitHub Free plan does not enforce branch protection on private repo '{self.central_gate_repo_name}'. "
                 "Set visibility to Public or upgrade to GitHub Team."
             )
+        if self.central_gate_visibility == "private":
+            warnings.append(
+                f"Private '{self.central_gate_repo_name}' requires a read-only GATES_READ_TOKEN secret "
+                "(Contents: Read-only) in Step 5 so other repos can check out engine scripts. "
+                "Public platform-gates contains zero secrets/business code and works with zero extra tokens."
+            )
 
         seen_names: set[str] = {self.central_gate_repo_name.lower()}
         for spec in self.starter_repos:
@@ -431,7 +437,12 @@ class OrgBlueprint:
         return self.deploy_provider if chosen == "inherit" else chosen
 
     def needs_secrets_step(self) -> bool:
-        if self.deploy_provider != "none" or self.coolify_url or self.enable_showcase_repo:
+        if (
+            self.deploy_provider != "none"
+            or self.coolify_url
+            or self.enable_showcase_repo
+            or self.central_gate_visibility == "private"
+        ):
             return True
         return any(
             s.create_holdout or self.effective_deploy_provider(s) != "none"

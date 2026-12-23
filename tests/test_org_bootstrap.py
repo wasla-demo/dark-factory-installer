@@ -1244,5 +1244,114 @@ class TestUserOrgDiscovery(unittest.TestCase):
                 server.server_close()
 
 
+class TestLiveProgressAndPrivateGates(unittest.TestCase):
+    def test_caller_examples_include_actions_read_and_private_gates_warning(self) -> None:
+        files = render_platform_gates_files(
+            org="acme-corp",
+            repo_name="platform-gates",
+            codeowners=["@alice", "@bob"],
+        )
+        for tier in ("1", "2", "3"):
+            self.assertIn("actions: read", files[f"examples/caller-tier-{tier}.yml"])
+
+        bp = OrgBlueprint(org_name="acme-corp", github_plan="team", central_gate_visibility="private")
+        warns = bp.validate()
+        self.assertTrue(any("GATES_READ_TOKEN" in w for w in warns))
+        self.assertTrue(bp.needs_secrets_step())
+
+    def test_bootstrap_progress_callback_and_async_wizard_endpoints(self) -> None:
+        import threading
+        import time
+        import urllib.request
+
+        from dark_factory.config import ConfigStore
+        from dark_factory.wizard import create_server
+
+        mock_gh = _MockOrgGitHub()
+        events: list[tuple[str, str, int]] = []
+        bp = OrgBlueprint(
+            org_name="acme-corp",
+            github_plan="free",
+            codeowners=["@alice", "@bob"],
+            enable_project_board=False,
+            create_org_dot_github=False,
+        )
+        with mock.patch("dark_factory.org_bootstrap.github_request", side_effect=mock_gh.request), \
+             mock.patch("dark_factory.provision.github_request", side_effect=mock_gh.request), \
+             mock.patch("dark_factory.labels.github_request", side_effect=lambda m, p, **kw: (200, [] if m == "GET" else {})), \
+             mock.patch("dark_factory.projects.github_request", side_effect=lambda m, p, **kw: (200, [] if m == "GET" else {})):
+            rep = bootstrap_organization(
+                blueprint=bp,
+                token="tok",
+                progress_cb=lambda stage, msg, pct: events.append((stage, msg, pct)),
+            )
+        self.assertTrue(rep["passed"])
+        pcts = [e[2] for e in events]
+        self.assertEqual(pcts, sorted(pcts))
+        self.assertEqual(pcts[-1], 100)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ConfigStore(root=Path(tmp) / "cfg", admin_root=Path(tmp) / "sealed")
+            pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n"
+            store.save_admin_private_key("acme", pem)
+            store.save_profile(
+                CompanyProfile(
+                    slug="acme",
+                    owner="acme-corp",
+                    account_type="organization",
+                    admin_app_id=1,
+                    admin_installation_id=2,
+                    blueprint=bp.to_dict(),
+                )
+            )
+            server, state = create_server(store, port=0)
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                fake_report = {
+                    "passed": True,
+                    "org": "acme-corp",
+                    "central_gate_repo": "acme-corp/platform-gates",
+                    "central_gate_ref": "a" * 40,
+                    "platform_gates": {"passed": True},
+                    "repos": [],
+                    "steps": [],
+                }
+
+                def fake_bootstrap(*, progress_cb=None, **kwargs):
+                    if progress_cb:
+                        progress_cb("platform-gates", "Creating platform-gates...", 20)
+                        progress_cb("done", "Complete!", 100)
+                    return fake_report
+
+                from dark_factory.github_app import MintedToken
+
+                fake_mint = MintedToken(token="t", expires_at="", permissions={}, repository_selection="all", repositories=[])
+                with mock.patch("dark_factory.wizard.mint_installation_token", return_value=fake_mint), \
+                     mock.patch("dark_factory.wizard.bootstrap_organization", side_effect=fake_bootstrap):
+                    req = urllib.request.Request(
+                        f"{state.base_url}/api/bootstrap-org/start",
+                        data=json.dumps({"company": "acme"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-DF-CSRF": state.csrf_token},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        started = json.loads(r.read().decode("utf-8"))
+                    job_id = started["job_id"]
+                    job = None
+                    for _ in range(30):
+                        with urllib.request.urlopen(f"{state.base_url}/api/bootstrap-org/status?job={job_id}", timeout=5) as r:
+                            job = json.loads(r.read().decode("utf-8"))
+                        if job["status"] in ("done", "error"):
+                            break
+                        time.sleep(0.05)
+                    self.assertIsNotNone(job)
+                    self.assertEqual(job["status"], "done", job)
+                    self.assertEqual(job["pct"], 100)
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main()

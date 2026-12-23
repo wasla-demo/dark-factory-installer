@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import re
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +64,7 @@ def _render_caller_example(*, full_gate_repo: str, tier: str, ref: str) -> str:
         f"    branches: [main]\n\n"
         f"permissions:\n"
         f"  contents: read\n"
+        f"  actions: read\n"
         f"  security-events: write\n"
         f"  pull-requests: read\n\n"
         f"jobs:\n"
@@ -311,6 +313,8 @@ def _render_pr_governance_caller(
         f"      max_lines: {int(max_lines)}\n"
         f"      max_files: {int(max_files)}\n"
         "      block_suppressions: true\n"
+        "    secrets:\n"
+        "      GATES_READ_TOKEN: ${{ secrets.GATES_READ_TOKEN }}\n"
     )
 
 
@@ -1294,11 +1298,22 @@ def bootstrap_organization(
     blueprint: OrgBlueprint,
     token: str,
     api_base: str = GITHUB_API_BASE,
+    progress_cb: Callable[[str, str, int], None] | None = None,
 ) -> dict[str, Any]:
     """Bootstrap central platform-gates + all starter repos + private holdout repos."""
+    def _emit(stage: str, message: str, pct: int) -> None:
+        if progress_cb is None:
+            return
+        try:
+            progress_cb(stage, message, max(0, min(100, int(pct))))
+        except Exception:
+            pass
+
+    _emit("validate", "Validating Organization Blueprint...", 5)
     warnings = blueprint.validate()
     steps: list[dict[str, Any]] = []
 
+    _emit("platform-gates", f"Creating & locking central {blueprint.org_name}/{blueprint.central_gate_repo_name}...", 15)
     gate_res = bootstrap_platform_gates(blueprint=blueprint, token=token, api_base=api_base)
     central_gate_ref = gate_res["commit_sha"]
     steps.append(
@@ -1316,6 +1331,7 @@ def bootstrap_organization(
     project_res: dict[str, Any] | None = None
     project_url: str | None = None
     if blueprint.account_type == "organization" and blueprint.enable_project_board:
+        _emit("project-v2", f"Setting up GitHub Project v2 board '{blueprint.project_board_title}'...", 30)
         project_res = bootstrap_org_project_v2(
             org=blueprint.org_name,
             title=blueprint.project_board_title or "Engineering & AI Delivery",
@@ -1335,7 +1351,10 @@ def bootstrap_organization(
 
     repo_results: list[dict[str, Any]] = []
     holdout_results: list[dict[str, Any]] = []
-    for spec in blueprint.starter_repos:
+    total_starters = len(blueprint.starter_repos)
+    for idx, spec in enumerate(blueprint.starter_repos):
+        pct = 40 + int((idx / max(total_starters, 1)) * 20)
+        _emit("starter-repo", f"Creating & locking {blueprint.org_name}/{spec.name} ({idx + 1}/{total_starters})...", pct)
         res = bootstrap_starter_repo(
             spec=spec,
             blueprint=blueprint,
@@ -1364,6 +1383,7 @@ def bootstrap_organization(
     showcase_seed: dict[str, Any] | None = None
     showcase_spec = blueprint.showcase_spec()
     if showcase_spec is not None:
+        _emit("showcase", f"Creating Role-Model Showcase {blueprint.org_name}/{showcase_spec.name} + private holdout...", 65)
         walkthrough_md = render_showcase_walkthrough(
             org=blueprint.org_name,
             repo_name=showcase_spec.name,
@@ -1394,6 +1414,7 @@ def bootstrap_organization(
                 ),
             }
         )
+        _emit("showcase-seed", "Seeding 5 demo Issues, Clean/Blocked PRs & Project v2 Kanban cards...", 78)
         showcase_seed = seed_showcase_repository(
             org=blueprint.org_name,
             repo_name=showcase_spec.name,
@@ -1416,6 +1437,7 @@ def bootstrap_organization(
 
     dot_github_res: dict[str, Any] | None = None
     if blueprint.account_type == "organization" and blueprint.create_org_dot_github:
+        _emit("org-health", f"Bootstrapping org-wide {blueprint.org_name}/.github templates...", 90)
         dot_github_res = bootstrap_org_dot_github(blueprint=blueprint, token=token, api_base=api_base)
         steps.append(
             {
@@ -1429,12 +1451,14 @@ def bootstrap_organization(
             }
         )
 
+    _emit("org-posture", f"Auditing organization security posture for {blueprint.org_name}...", 96)
     org_posture = audit_org_security_posture(
         org=blueprint.org_name,
         token=token,
         account_type=blueprint.account_type,
         api_base=api_base,
     )
+    _emit("done", "Organization bootstrap complete!", 100)
 
     passed = bool(
         gate_res["passed"]

@@ -534,6 +534,15 @@
         </div>
       </div>
 
+      <div id="bProgressWrap" class="card" style="display:none;border-color:rgba(56,189,248,.45);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+          <strong id="bProgressLabel" style="font-size:13.5px;">Starting bootstrap…</strong>
+          <span id="bProgressMeta" class="tiny">0% · 0s</span>
+        </div>
+        <div class="progress-wrap"><div id="bProgressBar" class="progress-bar"></div></div>
+        <div id="bProgressLog" class="tiny" style="margin-top:10px;display:flex;flex-direction:column;gap:3px;"></div>
+      </div>
+
       <div id="bootstrapTourCard" class="card" style="display:none;border-color:rgba(56,189,248,.45);"></div>
       <div id="bootstrapOutput" class="check-list"></div>
     </section>
@@ -1240,6 +1249,9 @@ function updateBlueprintWarnings() {
   if (bp.github_plan === 'free' && bp.central_gate_visibility === 'private') {
     warns.push(`GitHub Free does not enforce branch protection on private '${bp.central_gate_repo_name}'. Use Public or GitHub Team.`);
   }
+  if (bp.central_gate_visibility === 'private') {
+    warns.push(`Private '${bp.central_gate_repo_name}' requires a read-only GATES_READ_TOKEN secret in Step 5 so other repos can check out gate engine scripts. Public platform-gates holds zero secrets/business code and works with zero extra tokens.`);
+  }
   bp.starter_repos.forEach(r => {
     if (bp.github_plan === 'free' && r.visibility === 'private') {
       warns.push(`GitHub Free does not enforce branch protection on private '${r.name}'. Use Public or GitHub Team.`);
@@ -1262,7 +1274,7 @@ function _clearTransientPanels() {
     'bootstrapOutput', 'coderScopeOutput', 'secretsOutput', 'verifyOutput',
     'manageOutput', 'scaffoldOutput', 'uninstallOutput', 'uninstallLinks'
   ].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = ''; });
-  ['uninstallPreviewBox', 'uninstallCompleteCard', 'uProgressWrap', 'bootstrapTourCard', 'verifyTourCard'].forEach(id => {
+  ['uninstallPreviewBox', 'uninstallCompleteCard', 'uProgressWrap', 'bProgressWrap', 'bootstrapTourCard', 'verifyTourCard'].forEach(id => {
     const el = document.getElementById(id);
     if (el) el.style.display = 'none';
   });
@@ -1612,6 +1624,18 @@ function renderContext() {
       + `</div>`;
   };
 
+  if (bp.central_gate_visibility === 'private') {
+    const gateRepoFull = `${ACTIVE.owner}/${bp.central_gate_repo_name || 'platform-gates'}`;
+    const targetRepos = allowList.length ? allowList : [`${ACTIVE.owner}/<your-app>`];
+    targetRepos.forEach(full => {
+      rowsHtml.push(makeFillRow(
+        'info',
+        `GATES_READ_TOKEN → ${full}`,
+        `Required because ${gateRepoFull} is private: 90-day Fine-Grained PAT (Contents: Read-only on ${gateRepoFull} ONLY) so security-gate & pr-governance can check out engine scripts.`,
+        full, 'GATES_READ_TOKEN', 'secret', '', 'Required Secret'
+      ));
+    });
+  }
   if (bp.enable_showcase_repo) {
     const scFull = `${ACTIVE.owner}/${bp.showcase_repo_name || 'df-role-model-demo'}`;
     rowsHtml.push(makeFillRow(
@@ -1793,11 +1817,47 @@ async function runBootstrapOrg() {
   clearBanner();
   if (!ACTIVE) return;
   const btn = document.getElementById('btnRunBootstrap');
+  const pWrap = document.getElementById('bProgressWrap');
+  const pLabel = document.getElementById('bProgressLabel');
+  const pMeta = document.getElementById('bProgressMeta');
+  const pBar = document.getElementById('bProgressBar');
+  const pLog = document.getElementById('bProgressLog');
   btn.disabled = true;
   btn.textContent = 'Bootstrapping…';
+  pWrap.style.display = 'block';
+  pBar.style.width = '3%';
+  pLabel.textContent = 'Starting organization bootstrap…';
+  pMeta.textContent = '3% · 0s';
+  pLog.innerHTML = '';
+  const startedAt = Date.now();
+  let timer = null;
+  let lastPct = 3;
+  const updateTimer = () => {
+    const secs = Math.round((Date.now() - startedAt) / 1000);
+    pMeta.textContent = `${lastPct}% · ${secs}s`;
+  };
+  timer = setInterval(updateTimer, 500);
   try {
-    const data = await apiPost('/api/bootstrap-org', { company: ACTIVE.slug });
-    STATE.companies = data.companies;
+    const started = await apiPost('/api/bootstrap-org/start', { company: ACTIVE.slug });
+    const jobId = started.job_id;
+    let job = null;
+    while (true) {
+      await new Promise(resolve => setTimeout(resolve, 700));
+      const res = await fetch(`/api/bootstrap-org/status?job=${encodeURIComponent(jobId)}`);
+      job = await res.json();
+      if (!res.ok) throw new Error(job.error || ('HTTP ' + res.status));
+      lastPct = Math.max(lastPct, Number(job.pct || 0));
+      pBar.style.width = `${lastPct}%`;
+      pLabel.textContent = job.current_step || 'Working…';
+      updateTimer();
+      if (Array.isArray(job.events) && job.events.length) {
+        pLog.innerHTML = job.events.map(ev => `<div>• <strong>${esc(ev.pct)}%</strong> — ${esc(ev.message)}</div>`).join('');
+      }
+      if (job.status === 'done' || job.status === 'error') break;
+    }
+    if (job.status === 'error') throw new Error(job.error || 'Bootstrap failed.');
+    const data = job.report || {};
+    STATE.companies = data.companies || STATE.companies;
     populateCompanies(ACTIVE.slug);
     renderStepsList('bootstrapOutput', data.steps || []);
     renderShowcaseTour('bootstrapTourCard', data.showcase || null);
@@ -1814,6 +1874,10 @@ async function runBootstrapOrg() {
       }).join('');
       bOut.insertAdjacentHTML('beforeend', postureHtml);
     }
+    lastPct = 100;
+    pBar.style.width = '100%';
+    pLabel.textContent = data.passed ? 'Organization bootstrap complete!' : 'Bootstrap finished with failures.';
+    updateTimer();
     showBanner(
       data.passed
         ? `Organization bootstrapped! platform-gates pinned @ ${(data.central_gate_ref || '').slice(0, 12)}.`
@@ -1821,8 +1885,10 @@ async function runBootstrapOrg() {
       data.passed ? 'ok' : 'bad'
     );
   } catch (err) {
+    pLabel.textContent = 'Bootstrap failed — see message above.';
     showBanner(err.message, 'bad');
   } finally {
+    if (timer) clearInterval(timer);
     btn.disabled = false;
     btn.textContent = 'Bootstrap Entire Organization ⚡';
   }
