@@ -81,6 +81,59 @@ def _ensure_repo_environment(repo: str, env_name: str) -> None:
         pass
 
 
+def _retry_with_other_gh_accounts(
+    cmd: list[str],
+    initial_proc: subprocess.CompletedProcess[str],
+    *,
+    input_value: str | None = None,
+    timeout: int = 20,
+) -> subprocess.CompletedProcess[str]:
+    """If the default gh account fails with auth/404/403, retry with other local gh accounts."""
+    err_low = ((initial_proc.stderr or "") + " " + (initial_proc.stdout or "")).lower()
+    if not any(
+        marker in err_low
+        for marker in ("404", "403", "not found", "resource not accessible", "permission", "could not resolve")
+    ):
+        return initial_proc
+    auth = check_gh_auth()
+    accounts = list(auth.get("accounts") or [])
+    if len(accounts) < 2:
+        return initial_proc
+    for acct in accounts:
+        try:
+            tok_proc = subprocess.run(
+                ["gh", "auth", "token", "--user", acct],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        tok = (tok_proc.stdout or "").strip()
+        if tok_proc.returncode != 0 or not tok:
+            continue
+        env_copy = dict(os.environ)
+        env_copy["GH_TOKEN"] = tok
+        try:
+            retry = subprocess.run(
+                cmd,
+                input=input_value,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=env_copy,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            continue
+        if retry.returncode == 0:
+            return retry
+    return initial_proc
+
+
 def push_repo_secret(
     *,
     repo: str,
@@ -112,12 +165,62 @@ def push_repo_secret(
         )
     except subprocess.TimeoutExpired:
         return False, "gh secret set timed out."
+    if proc.returncode != 0:
+        proc = _retry_with_other_gh_accounts(cmd, proc, input_value=value, timeout=20)
     target = f"{repo.strip()} (env: {env_name.strip()})" if env_name and env_name.strip() else repo.strip()
     if proc.returncode == 0:
         return True, f"Updated secret {name.strip()} on {target}."
     err = (proc.stderr or proc.stdout or "").strip()
     err = err.replace(value, "[REDACTED]").replace(value.strip(), "[REDACTED]")
     return False, f"gh secret set failed on {target}: {err[:240]}"
+
+
+def push_org_secret(
+    *,
+    org: str,
+    name: str,
+    value: str,
+    visibility: str = "all",
+) -> tuple[bool, str]:
+    """Push an Organization-level GitHub Actions secret via `gh secret set --org` (stdin only)."""
+    cleaned_org = org.strip()
+    if not cleaned_org or not ORG_NAME_RE.match(cleaned_org):
+        raise ValueError(
+            f"Invalid GitHub organization name: {org!r} (letters, digits, and '-' only)."
+        )
+    cleaned_name = name.strip()
+    if not SECRET_NAME_RE.match(cleaned_name):
+        raise ValueError(
+            f"Invalid secret name: {name!r} (use uppercase A-Z, 0-9, '_')."
+        )
+    vis = (visibility or "all").strip().lower()
+    if vis not in ("all", "private"):
+        raise ValueError("visibility must be 'all' or 'private'.")
+    if not value:
+        raise ValueError("Secret value must not be empty.")
+    if shutil.which("gh") is None:
+        return False, "gh CLI is not installed."
+
+    cmd = ["gh", "secret", "set", cleaned_name, "--org", cleaned_org, "--visibility", vis]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=value,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "gh secret set --org timed out."
+    if proc.returncode != 0:
+        proc = _retry_with_other_gh_accounts(cmd, proc, input_value=value, timeout=20)
+    if proc.returncode == 0:
+        return True, f"Updated org secret {cleaned_name} on {cleaned_org} (visibility: {vis})."
+    err = (proc.stderr or proc.stdout or "").strip()
+    err = err.replace(value, "[REDACTED]").replace(value.strip(), "[REDACTED]")
+    return False, f"gh secret set --org failed on {cleaned_org}: {err[:240]}"
 
 
 def push_repo_variable(
