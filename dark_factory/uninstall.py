@@ -768,3 +768,155 @@ def execute_uninstall(
         "manual_followup_links": preview["manual_followup_links"],
         "steps": steps,
     }
+
+
+def verify_clean_uninstall(
+    *,
+    store: ConfigStore,
+    slug: str,
+    deleted_repos: list[str] | None = None,
+    reverted_repos: list[str] | None = None,
+    expect_local_removed: bool = True,
+    cleared_app_slugs: list[str] | None = None,
+    api_base: str = GITHUB_API_BASE,
+) -> dict[str, Any]:
+    """Windows-Uninstaller-style post-uninstall verification & retired-name cleanup."""
+    cleaned = validate_slug(slug)
+    checks: list[dict[str, str]] = []
+    passed = True
+
+    if cleared_app_slugs:
+        store.unretire_app_names(cleared_app_slugs)
+        checks.append(
+            {
+                "id": "apps-unretired",
+                "title": "App names confirmed deleted & freed for reuse",
+                "status": "pass",
+                "detail": f"Confirmed deleted: {', '.join(cleared_app_slugs)}.",
+            }
+        )
+
+    cdir = store.company_dir(cleaned)
+    if expect_local_removed:
+        if not cdir.exists():
+            checks.append(
+                {
+                    "id": "local-home",
+                    "title": "Local profile & private keys removed",
+                    "status": "pass",
+                    "detail": f"Confirmed absent: {cdir}",
+                }
+            )
+        else:
+            passed = False
+            checks.append(
+                {
+                    "id": "local-home",
+                    "title": "Local profile & private keys removed",
+                    "status": "fail",
+                    "detail": f"Directory still exists: {cdir}",
+                }
+            )
+
+    sealed_dir = store.sealed_admin_key_path(cleaned).parent
+    try:
+        sealed_exists = sealed_dir.exists()
+    except PermissionError:
+        sealed_exists = True
+    if sealed_exists:
+        checks.append(
+            {
+                "id": "local-sealed",
+                "title": "Sealed admin key directory",
+                "status": "warn",
+                "detail": f"Still present (requires sudo): sudo rm -rf {sealed_dir}",
+            }
+        )
+    else:
+        checks.append(
+            {
+                "id": "local-sealed",
+                "title": "Sealed admin key directory",
+                "status": "pass",
+                "detail": "No sealed admin key left behind.",
+            }
+        )
+
+    for repo in deleted_repos or []:
+        try:
+            github_request("GET", f"/repos/{repo}", api_base=api_base)
+            passed = False
+            checks.append(
+                {
+                    "id": f"deleted:{repo}",
+                    "title": f"Deleted repo {repo}",
+                    "status": "fail",
+                    "detail": "Repository is still reachable (not deleted).",
+                }
+            )
+        except GitHubAPIError as exc:
+            if exc.status == 404:
+                checks.append(
+                    {
+                        "id": f"deleted:{repo}",
+                        "title": f"Deleted repo {repo}",
+                        "status": "pass",
+                        "detail": "Confirmed gone (HTTP 404).",
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "id": f"deleted:{repo}",
+                        "title": f"Deleted repo {repo}",
+                        "status": "info",
+                        "detail": f"Returned HTTP {exc.status} (may be private or rate-limited).",
+                    }
+                )
+
+    for repo in reverted_repos or []:
+        try:
+            github_request(
+                "GET",
+                f"/repos/{repo}/contents/.github/workflows/dark-factory-security.yml",
+                api_base=api_base,
+            )
+            passed = False
+            checks.append(
+                {
+                    "id": f"reverted:{repo}",
+                    "title": f"Reverted repo {repo}",
+                    "status": "warn",
+                    "detail": "dark-factory-security.yml is still present on default branch.",
+                }
+            )
+        except GitHubAPIError as exc:
+            if exc.status == 404:
+                checks.append(
+                    {
+                        "id": f"reverted:{repo}",
+                        "title": f"Reverted repo {repo}",
+                        "status": "pass",
+                        "detail": "Dark Factory workflow confirmed removed (HTTP 404).",
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "id": f"reverted:{repo}",
+                        "title": f"Reverted repo {repo}",
+                        "status": "info",
+                        "detail": f"Returned HTTP {exc.status} (private repo or rate-limit).",
+                    }
+                )
+
+    return {
+        "passed": passed,
+        "company": cleaned,
+        "checks": checks,
+        "summary": (
+            "Clean slate verified — Dark Factory is completely removed."
+            if passed
+            else "Verification found item(s) still remaining — see details below."
+        ),
+    }

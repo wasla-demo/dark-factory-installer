@@ -560,3 +560,29 @@ class ConfigStore:
         while f"{candidate}-{idx}".lower() in retired:
             idx += 1
         return f"{candidate}-{idx}"
+
+    def unretire_app_names(self, names: list[str]) -> None:
+        """Remove confirmed-deleted App slugs from retired-app-names.json so they can be reused."""
+        to_remove = {str(n).strip().lower() for n in names if n and str(n).strip()}
+        if not to_remove:
+            return
+        remaining = [n for n in self.load_retired_app_names() if n not in to_remove]
+        target = self.retired_apps_path()
+        if not remaining:
+            if target.exists():
+                target.unlink()
+            return
+        self._ensure_dir(self.root)
+        tmp = self.root / ".retired-app-names.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(remaining, fh, indent=2)
+                fh.write("\n")
+        except Exception:
+            if tmp.exists():
+                tmp.unlink()
+            raise
+        os.replace(tmp, target)
+        os.chmod(target, 0o600)
+        self._chown_to_sudo_owner(target)

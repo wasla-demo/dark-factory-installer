@@ -355,6 +355,36 @@ class TestWizardUninstallEndpoints(unittest.TestCase):
         self.assertNotIn("qbizns", html)
         self.assertIn("Open All Cleanup Tabs", html)
         self.assertIn("copyAppSlug", html)
+        self.assertIn("uninstallCompleteCard", html)
+        self.assertIn("verifyCleanUninstallUI", html)
+        self.assertIn("finishUninstallUI", html)
+
+    def test_verify_clean_uninstall_and_unretire_endpoint(self) -> None:
+        self.store.record_retired_app_names(["gone-df-coder", "gone-df-admin"])
+        self.assertEqual(self.store.choose_available_app_name("gone-df-coder"), "gone-df-coder-2")
+
+        s_csrf, _ = self._post("/api/uninstall/verify", {"company": "gone"}, csrf="bad")
+        self.assertEqual(s_csrf, 403)
+
+        with mock.patch(
+            "dark_factory.uninstall.github_request",
+            side_effect=GitHubAPIError(404, "Not Found"),
+        ):
+            status, body = self._post(
+                "/api/uninstall/verify",
+                {
+                    "company": "gone",
+                    "deleted_repos": ["GoneOrg/platform-gates"],
+                    "reverted_repos": ["GoneOrg/my-app"],
+                    "expect_local_removed": True,
+                    "cleared_app_slugs": ["gone-df-coder", "gone-df-admin"],
+                },
+            )
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["passed"], body)
+        # Confirmed deleted app names are now freed for reuse
+        self.assertEqual(self.store.choose_available_app_name("gone-df-coder"), "gone-df-coder")
+        self.assertEqual(self.store.load_retired_app_names(), [])
 
     def test_retired_app_names_and_secret_delete_and_pat_link_hidden(self) -> None:
         from dark_factory.secrets_helper import delete_repo_secret

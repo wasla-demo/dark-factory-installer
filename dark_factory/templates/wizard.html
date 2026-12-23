@@ -187,6 +187,10 @@
     background: #0d1629; cursor: pointer; text-align: left; color: var(--text);
   }
   .mode-card.active { border-color: rgba(239,68,68,.65); background: rgba(239,68,68,.10); }
+  .progress-wrap { background: #0c1426; border: 1px solid var(--line); border-radius: 999px; height: 10px; overflow: hidden; margin-top: 8px; }
+  .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--ok)); transition: width .35s ease; }
+  .complete-card { border-color: rgba(34,197,94,.5) !important; background: linear-gradient(180deg, rgba(34,197,94,.08), var(--card)); }
+  .complete-icon { width: 44px; height: 44px; border-radius: 50%; background: rgba(34,197,94,.18); border: 1px solid rgba(34,197,94,.5); color: #4ade80; display: grid; place-items: center; font-size: 22px; font-weight: 800; flex-shrink: 0; }
   @media (max-width: 860px) { .mode-grid { grid-template-columns: 1fr; } }
 </style>
 </head>
@@ -639,6 +643,15 @@
         </div>
       </div>
 
+      <div id="uProgressWrap" class="card" style="display:none;">
+        <div style="display:flex;justify-content:space-between;align-items:center;">
+          <strong id="uProgressLabel" style="font-size:13px;">Preparing uninstall…</strong>
+          <span id="uProgressPct" class="tiny">0%</span>
+        </div>
+        <div class="progress-wrap"><div id="uProgressBar" class="progress-bar"></div></div>
+      </div>
+
+      <div id="uninstallCompleteCard" class="card complete-card" style="display:none;"></div>
       <div id="uninstallOutput" class="check-list"></div>
       <div id="uninstallLinks" class="check-list"></div>
     </section>
@@ -1450,28 +1463,70 @@ async function executeUninstallUI() {
   const confirm_slug = document.getElementById('uConfirmSlug').value.trim();
   const payload = { ...getUninstallSelectionPayload(), confirm_slug };
   const btn = document.getElementById('btnExecUninstall');
+  const progWrap = document.getElementById('uProgressWrap');
+  const progBar = document.getElementById('uProgressBar');
+  const progLabel = document.getElementById('uProgressLabel');
+  const progPct = document.getElementById('uProgressPct');
+  const completeCard = document.getElementById('uninstallCompleteCard');
+  progWrap.style.display = 'block';
+  completeCard.style.display = 'none';
+  progBar.style.width = '35%';
+  progPct.textContent = '35%';
+  progLabel.textContent = 'Removing protections, files, App installations & local keys…';
   btn.disabled = true;
   btn.textContent = 'Uninstalling…';
   try {
     const data = await apiPost('/api/uninstall/execute', payload);
+    progBar.style.width = '100%';
+    progPct.textContent = '100%';
+    progLabel.textContent = data.passed ? 'Uninstall finished — review checklist & click Finish.' : 'Uninstall finished with errors.';
     renderStepsList('uninstallOutput', data.steps || []);
-    const linksEl = document.getElementById('uninstallLinks');
+
+    const deletedRepos = (data.repo_results || []).filter(r => r.passed && r.action === 'delete').map(r => r.repo);
+    const revertedRepos = (data.repo_results || []).filter(r => r.passed && r.action === 'revert').map(r => r.repo);
     const links = data.manual_followup_links || [];
     window._UNINSTALL_URLS = links.map(l => l.url);
-    if (links.length) {
-      const openAllBtn = links.length > 1
-        ? `<button type="button" class="primary sm" onclick="openAllUninstallLinks()">Open All Cleanup Tabs ↗</button>`
+    window._LAST_UNINSTALL_RECEIPT = {
+      company: payload.company,
+      mode: payload.mode,
+      deleted_repos: deletedRepos,
+      reverted_repos: revertedRepos,
+      expect_local_removed: payload.mode === 'full' && payload.delete_local_profile,
+      manual_followup_links: links,
+      passed: data.passed,
+      app_count: (data.app_results || []).filter(a => a.passed).length,
+    };
+
+    const checklistHtml = links.map((l, idx) => {
+      const slugAttr = l.copy_text ? `data-app-slug="${esc(l.copy_text)}"` : '';
+      const copyBtn = l.copy_text
+        ? `<button type="button" class="secondary sm" data-copy="${esc(l.copy_text)}" onclick="copyAppSlug(this)">Copy ${esc(l.copy_text)}</button>`
         : '';
-      const rows = links.map((l, idx) => {
-        const copyBtn = l.copy_text
-          ? `<button type="button" class="secondary sm" data-copy="${esc(l.copy_text)}" onclick="copyAppSlug(this)">Copy ${esc(l.copy_text)}</button>`
-          : '';
-        return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;"><a class="link-btn" href="${esc(l.url)}" target="_blank" rel="noopener">${idx + 1}. ${esc(l.label)} ↗</a>${copyBtn}</div>`;
-      }).join('');
-      linksEl.innerHTML = `<div class="card"><strong>Both Apps are already disconnected (0 repo access, local keys deleted).</strong><div class="tiny" style="margin-top:4px;">Deleting empty App registrations requires GitHub Sudo Mode in the browser (optional cosmetic cleanup — re-installs automatically pick unique names if skipped).</div>${rows}<div class="actions" style="margin-top:12px;">${openAllBtn}</div></div>`;
-    } else {
-      linksEl.innerHTML = '';
-    }
+      return `<label style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:8px;color:var(--text);font-weight:500;">`
+        + `<input type="checkbox" class="u-done-check" ${slugAttr} style="width:auto;" />`
+        + `<a class="link-btn" href="${esc(l.url)}" target="_blank" rel="noopener">${idx + 1}. ${esc(l.label)} ↗</a>`
+        + copyBtn
+        + `</label>`;
+    }).join('');
+    const openAllBtn = links.length > 1
+      ? `<button type="button" class="secondary sm" onclick="openAllUninstallLinks()">Open All Cleanup Tabs ↗</button>`
+      : '';
+
+    completeCard.style.display = 'block';
+    completeCard.innerHTML =
+      `<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">`
+      + `<div class="complete-icon">${data.passed ? '✓' : '!'}</div>`
+      + `<div><strong style="font-size:16px;">${data.passed ? 'Uninstall Almost Done — Final Check' : 'Uninstall Finished with Warnings'}</strong>`
+      + `<div class="tiny">Reverted: <strong>${revertedRepos.length}</strong> · Deleted: <strong>${deletedRepos.length}</strong> · Apps Disconnected: <strong>${window._LAST_UNINSTALL_RECEIPT.app_count}</strong> · Local Keys: <strong>${window._LAST_UNINSTALL_RECEIPT.expect_local_removed ? 'Removed' : 'Kept'}</strong></div></div></div>`
+      + (links.length
+          ? `<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line);"><div class="tiny">Optional browser cleanup (GitHub requires Sudo Mode to delete empty App registrations; check each once done):</div>${checklistHtml}<div class="actions" style="margin-top:10px;">${openAllBtn}</div></div>`
+          : '')
+      + `<div class="actions" style="margin-top:14px;">`
+      + `<button type="button" class="secondary" onclick="verifyCleanUninstallUI()">Verify Clean Slate ✓</button>`
+      + `<button type="button" class="success" onclick="finishUninstallUI()">✓ Finish Uninstall</button>`
+      + `</div><div id="uVerifyOutput" class="check-list" style="margin-top:10px;"></div>`;
+    document.getElementById('uninstallLinks').innerHTML = '';
+
     STATE.companies = data.companies || [];
     document.getElementById('uConfirmSlug').value = '';
     if (UNINSTALL_MODE === 'full' && payload.delete_local_profile) {
@@ -1486,15 +1541,55 @@ async function executeUninstallUI() {
       await loadUninstallPreview(false);
     }
     showBanner(
-      data.passed ? 'Uninstall complete! See receipt & optional follow-up links below.' : 'Uninstall finished with some failures — inspect receipt below.',
+      data.passed ? 'Uninstall complete! Click Verify Clean Slate or Finish Uninstall below.' : 'Uninstall finished with some failures — inspect receipt below.',
       data.passed ? 'ok' : 'bad'
     );
   } catch (err) {
+    progBar.style.width = '100%';
+    progLabel.textContent = 'Uninstall failed.';
     showBanner(err.message, 'bad');
   } finally {
     btn.textContent = 'Execute Uninstall';
     updateUninstallButton();
   }
+}
+
+async function verifyCleanUninstallUI() {
+  const rec = window._LAST_UNINSTALL_RECEIPT;
+  if (!rec) return null;
+  const clearedSlugs = Array.from(document.querySelectorAll('.u-done-check:checked[data-app-slug]'))
+    .map(cb => cb.dataset.appSlug)
+    .filter(Boolean);
+  const data = await apiPost('/api/uninstall/verify', {
+    company: rec.company,
+    deleted_repos: rec.deleted_repos,
+    reverted_repos: rec.reverted_repos,
+    expect_local_removed: rec.expect_local_removed,
+    cleared_app_slugs: clearedSlugs,
+  });
+  renderStepsList('uVerifyOutput', data.checks || []);
+  showBanner(data.summary, data.passed ? 'ok' : 'warn');
+  return data;
+}
+
+async function finishUninstallUI() {
+  let report = null;
+  try {
+    report = await verifyCleanUninstallUI();
+  } catch (_) {}
+  const completeCard = document.getElementById('uninstallCompleteCard');
+  const ok = !report || report.passed;
+  completeCard.innerHTML =
+    `<div style="display:flex;align-items:center;gap:14px;">`
+    + `<div class="complete-icon">${ok ? '✓' : '!'}</div>`
+    + `<div><strong style="font-size:17px;">${ok ? 'Uninstall Complete — Account & Machine Clean!' : 'Uninstall Finished — Check Items Below'}</strong>`
+    + `<div class="tiny" style="margin-top:4px;">${esc(report ? report.summary : 'Dark Factory has been removed cleanly.')}</div></div></div>`
+    + `<div id="uVerifyOutput" class="check-list" style="margin-top:12px;"></div>`
+    + `<div class="actions" style="margin-top:14px;">`
+    + `<button type="button" class="primary" onclick="startNewOrg()">+ Set Up a New Organization</button>`
+    + `<button type="button" class="secondary" onclick="goStep('blueprint')">Back to Overview</button>`
+    + `</div>`;
+  if (report) renderStepsList('uVerifyOutput', report.checks || []);
 }
 
 function openAllUninstallLinks() {

@@ -42,7 +42,7 @@ from .org_bootstrap import bootstrap_organization, verify_coder_scope
 from .proof import run_security_proof
 from .provision import provision_repository, resolve_central_gate_sha
 from .secrets_helper import check_gh_auth, push_repo_secret, push_repo_variable
-from .uninstall import build_uninstall_preview, execute_uninstall
+from .uninstall import build_uninstall_preview, execute_uninstall, verify_clean_uninstall
 
 TEMPLATE_PATH = Path(__file__).parent / "templates" / "wizard.html"
 
@@ -671,6 +671,24 @@ def make_handler(wizard_state: WizardState):
                         remove_files=bool(body.get("remove_files", True)),
                         revert_settings=bool(body.get("revert_settings", True)),
                         delete_local_profile=bool(body.get("delete_local_profile", True)),
+                        api_base=wizard_state.api_base,
+                    )
+                    report["companies"] = wizard_state.serialize_companies()
+                    self._send_json(report)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/uninstall/verify":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    report = verify_clean_uninstall(
+                        store=wizard_state.store,
+                        slug=slug,
+                        deleted_repos=list(body.get("deleted_repos") or []),
+                        reverted_repos=list(body.get("reverted_repos") or []),
+                        expect_local_removed=bool(body.get("expect_local_removed", True)),
+                        cleared_app_slugs=list(body.get("cleared_app_slugs") or []),
                         api_base=wizard_state.api_base,
                     )
                     report["companies"] = wizard_state.serialize_companies()
