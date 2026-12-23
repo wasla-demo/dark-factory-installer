@@ -99,13 +99,17 @@ def push_repo_variable(
     repo: str,
     name: str,
     value: str,
+    env_name: str | None = None,
 ) -> tuple[bool, str]:
     """Push a non-secret GitHub Actions variable via `gh variable set`."""
     _validate_target(repo, name)
     if shutil.which("gh") is None:
         return False, "gh CLI is not installed."
 
-    cmd = ["gh", "variable", "set", name.strip(), "--repo", repo.strip(), "--body", value.strip()]
+    cmd = ["gh", "variable", "set", name.strip(), "--repo", repo.strip()]
+    if env_name and env_name.strip():
+        cmd.extend(["--env", env_name.strip()])
+    cmd.extend(["--body", value.strip()])
     proc = subprocess.run(
         cmd,
         stdout=subprocess.PIPE,
@@ -113,10 +117,11 @@ def push_repo_variable(
         text=True,
         check=False,
     )
+    target = f"{repo.strip()} (env: {env_name.strip()})" if env_name and env_name.strip() else repo.strip()
     if proc.returncode == 0:
-        return True, f"Updated variable {name.strip()} on {repo.strip()}."
+        return True, f"Updated variable {name.strip()} on {target}."
     err = (proc.stderr or proc.stdout or "").strip()
-    return False, f"gh variable set failed on {repo.strip()}: {err[:240]}"
+    return False, f"gh variable set failed on {target}: {err[:240]}"
 
 
 def delete_repo_secret(

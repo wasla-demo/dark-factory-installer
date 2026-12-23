@@ -315,12 +315,47 @@
             </select>
           </div>
           <div>
-            <label for="bCoolifyUrl">Coolify URL (optional)</label>
-            <input id="bCoolifyUrl" placeholder="https://coolify.example.com" />
-          </div>
-          <div>
             <label for="bBranch">Default Branch Name</label>
             <input id="bBranch" value="main" placeholder="main" />
+          </div>
+        </div>
+
+        <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line);">
+          <div class="tiny" style="font-weight:700;color:#93c5fd;margin-bottom:8px;">Default Deployment Provider (Optional — Provider-Agnostic)</div>
+          <div class="grid-2">
+            <div>
+              <label for="bDeployProvider">Default Deploy Target</label>
+              <select id="bDeployProvider" onchange="onDeployProviderChange()">
+                <option value="none" selected>None (CI &amp; Security Gates only)</option>
+                <option value="ssh-docker">VPS / Docker over SSH (Hetzner, Vultr, DO Droplet, EC2, any Linux server)</option>
+                <option value="aws">AWS (ECS / Fargate or App Runner via OIDC)</option>
+                <option value="gcp">Google Cloud (Cloud Run via OIDC)</option>
+                <option value="digitalocean">DigitalOcean (App Platform)</option>
+                <option value="kubernetes">Kubernetes (EKS, GKE, DOKS, VKE, Hetzner k3s)</option>
+                <option value="coolify">Coolify (Self-Hosted PaaS)</option>
+                <option value="cloudflare">Cloudflare (Workers &amp; Pages)</option>
+                <option value="webhook">Universal Webhook (Dokploy, Render, Railway, Fly.io, Vercel, Custom)</option>
+              </select>
+            </div>
+            <div>
+              <label for="bDeployEnv">GitHub Deploy Environment</label>
+              <input id="bDeployEnv" value="production" placeholder="production" />
+            </div>
+          </div>
+          <div id="deployProviderSummary" class="tiny" style="margin-top:6px;"></div>
+          <div id="deployExtraFields" class="grid-2" style="margin-top:10px;display:none;">
+            <div id="deployEndpointWrap">
+              <label id="bDeployEndpointLabel" for="bDeployEndpoint">Host / Endpoint (optional)</label>
+              <input id="bDeployEndpoint" placeholder="" />
+            </div>
+            <div id="deployRegionWrap" style="display:none;">
+              <label id="bDeployRegionLabel" for="bDeployRegion">Region (optional)</label>
+              <input id="bDeployRegion" placeholder="" />
+            </div>
+            <div>
+              <label for="bDeployHealthUrl">Live Health Check URL (optional)</label>
+              <input id="bDeployHealthUrl" placeholder="https://api.example.com/health" />
+            </div>
           </div>
         </div>
 
@@ -335,12 +370,13 @@
           <table class="repo-table">
             <thead>
               <tr>
-                <th style="width:24%;">Repo Name</th>
-                <th style="width:14%;">Tier</th>
-                <th style="width:15%;">Visibility</th>
-                <th style="width:24%;">Template</th>
-                <th style="width:13%;">Holdout</th>
-                <th style="width:10%;"></th>
+                <th style="width:20%;">Repo Name</th>
+                <th style="width:12%;">Tier</th>
+                <th style="width:13%;">Visibility</th>
+                <th style="width:20%;">Template</th>
+                <th style="width:18%;">Deploy</th>
+                <th style="width:9%;">Holdout</th>
+                <th style="width:8%;"></th>
               </tr>
             </thead>
             <tbody id="starterRows"></tbody>
@@ -455,10 +491,10 @@
     <!-- STEP 5: SECRETS (OPTIONAL) -->
     <section class="pane" id="pane-secrets">
       <div>
-        <h2>Step 5 — Secrets &amp; Holdout Token (Optional)</h2>
+        <h2>Step 5 — Secrets &amp; Deploy Credentials (Optional)</h2>
         <p class="sub">
-          The Admin App deliberately forbids <code>secrets:write</code>. Configure <code>HOLDOUT_TOKEN</code> or Coolify credentials
-          either through the GitHub UI deep-links below or via the optional local <code>gh</code> CLI helper (piped via stdin — never logged or saved).
+          The Admin App deliberately forbids <code>secrets:write</code>. Configure <code>HOLDOUT_TOKEN</code> and your chosen deployment provider's
+          secrets/variables (SSH VPS, AWS OIDC, GCP, DigitalOcean, Kubernetes, Coolify, Cloudflare, or Webhook) via GitHub UI or the local <code>gh</code> CLI helper (piped via stdin — never logged or saved).
         </p>
       </div>
 
@@ -664,7 +700,7 @@
 
 <script>
 const CSRF = document.querySelector('meta[name="df-csrf"]').content;
-let STATE = { companies: [], tiers: {} };
+let STATE = { companies: [], tiers: {}, deploy_providers: {} };
 let ACTIVE = null;
 let STARTER_REPOS = [];
 
@@ -764,6 +800,7 @@ function addStarterRow(spec = null) {
     visibility: 'public',
     create_holdout: false,
     template: 'empty-hardened',
+    deploy_provider: 'inherit',
     description: '',
   });
   renderStarterRows();
@@ -776,12 +813,63 @@ function removeStarterRow(idx) {
   updateBlueprintWarnings();
 }
 
+function onDeployProviderChange() {
+  const provider = document.getElementById('bDeployProvider').value || 'none';
+  const catalog = (STATE && STATE.deploy_providers) || {};
+  const meta = catalog[provider] || {};
+  const summaryEl = document.getElementById('deployProviderSummary');
+  const extraEl = document.getElementById('deployExtraFields');
+  const epWrap = document.getElementById('deployEndpointWrap');
+  const epLabel = document.getElementById('bDeployEndpointLabel');
+  const epInput = document.getElementById('bDeployEndpoint');
+  const regWrap = document.getElementById('deployRegionWrap');
+  const regLabel = document.getElementById('bDeployRegionLabel');
+  const regInput = document.getElementById('bDeployRegion');
+
+  summaryEl.textContent = meta.summary || '';
+  if (provider === 'none') {
+    extraEl.style.display = 'none';
+    return;
+  }
+  extraEl.style.display = '';
+  if (meta.endpoint_label) {
+    epWrap.style.display = '';
+    epLabel.textContent = meta.endpoint_label;
+    epInput.placeholder = meta.endpoint_placeholder || '';
+  } else {
+    epWrap.style.display = 'none';
+  }
+  if (meta.region_label) {
+    regWrap.style.display = '';
+    regLabel.textContent = meta.region_label;
+    regInput.placeholder = meta.region_placeholder || '';
+  } else {
+    regWrap.style.display = 'none';
+  }
+}
+
 function renderStarterRows() {
   const tbody = document.getElementById('starterRows');
   if (!STARTER_REPOS.length) {
-    tbody.innerHTML = '<tr><td colspan="6" class="tiny" style="padding:10px 4px;">No starter repos yet — only <code>platform-gates</code> will be created unless you click <strong>+ Add Starter Repo</strong>.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="tiny" style="padding:10px 4px;">No starter repos yet — only <code>platform-gates</code> will be created unless you click <strong>+ Add Starter Repo</strong>.</td></tr>';
     return;
   }
+  const deployOpts = (selected) => {
+    const val = selected || 'inherit';
+    const items = [
+      ['inherit', 'Org Default'],
+      ['none', 'None'],
+      ['ssh-docker', 'VPS / SSH Docker'],
+      ['aws', 'AWS (ECS/App Runner)'],
+      ['gcp', 'GCP (Cloud Run)'],
+      ['digitalocean', 'DO App Platform'],
+      ['kubernetes', 'Kubernetes'],
+      ['coolify', 'Coolify'],
+      ['cloudflare', 'Cloudflare'],
+      ['webhook', 'Webhook'],
+    ];
+    return items.map(([k, lbl]) => `<option value="${k}" ${val===k?'selected':''}>${lbl}</option>`).join('');
+  };
   tbody.innerHTML = STARTER_REPOS.map((r, i) => `
     <tr>
       <td><input value="${esc(r.name)}" placeholder="my-service" oninput="STARTER_REPOS[${i}].name=this.value.trim();updateBlueprintWarnings();" /></td>
@@ -809,6 +897,11 @@ function renderStarterRows() {
           <option value="static-site" ${r.template==='static-site'||r.template==='static-site-tier3'?'selected':''}>Static Site (HTML)</option>
         </select>
       </td>
+      <td>
+        <select onchange="STARTER_REPOS[${i}].deploy_provider=this.value;">
+          ${deployOpts(r.deploy_provider)}
+        </select>
+      </td>
       <td style="text-align:center;">
         <input type="checkbox" style="width:auto;" ${r.create_holdout?'checked':''} onchange="STARTER_REPOS[${i}].create_holdout=this.checked;" />
       </td>
@@ -820,6 +913,8 @@ function renderStarterRows() {
 function collectBlueprint() {
   const ownersRaw = document.getElementById('bOwners').value.trim();
   const codeowners = ownersRaw ? ownersRaw.replace(/,/g, ' ').split(/\s+/).filter(Boolean) : [];
+  const provider = document.getElementById('bDeployProvider').value || 'none';
+  const endpoint = document.getElementById('bDeployEndpoint').value.trim() || null;
   return {
     org_name: document.getElementById('bOrg').value.trim(),
     account_type: document.getElementById('bAccountType').value,
@@ -829,7 +924,12 @@ function collectBlueprint() {
     central_gate_repo_name: document.getElementById('bGateRepo').value.trim() || 'platform-gates',
     central_gate_visibility: document.getElementById('bGateVis').value,
     default_branch: document.getElementById('bBranch').value.trim() || 'main',
-    coolify_url: document.getElementById('bCoolifyUrl').value.trim() || null,
+    deploy_provider: provider,
+    deploy_endpoint: provider !== 'none' ? endpoint : null,
+    deploy_environment: document.getElementById('bDeployEnv').value.trim() || 'production',
+    deploy_region: provider !== 'none' ? (document.getElementById('bDeployRegion').value.trim() || null) : null,
+    deploy_health_url: provider !== 'none' ? (document.getElementById('bDeployHealthUrl').value.trim() || null) : null,
+    coolify_url: provider === 'coolify' ? endpoint : null,
     starter_repos: STARTER_REPOS.filter(r => r.name && r.name.trim()),
   };
 }
@@ -866,8 +966,13 @@ function startNewOrg() {
   document.getElementById('bAccountType').value = 'organization';
   document.getElementById('bGateRepo').value = 'platform-gates';
   document.getElementById('bGateVis').value = 'public';
-  document.getElementById('bCoolifyUrl').value = '';
   document.getElementById('bBranch').value = 'main';
+  document.getElementById('bDeployProvider').value = 'none';
+  document.getElementById('bDeployEndpoint').value = '';
+  document.getElementById('bDeployEnv').value = 'production';
+  document.getElementById('bDeployRegion').value = '';
+  document.getElementById('bDeployHealthUrl').value = '';
+  onDeployProviderChange();
   STARTER_REPOS = [];
   renderStarterRows();
   updateBlueprintWarnings();
@@ -888,6 +993,11 @@ function selectCompany(slug) {
     central_gate_repo_name: (ACTIVE.central_gate_repo || 'platform-gates').split('/').pop(),
     central_gate_visibility: 'public',
     default_branch: 'main',
+    deploy_provider: 'none',
+    deploy_endpoint: '',
+    deploy_environment: 'production',
+    deploy_region: '',
+    deploy_health_url: '',
     coolify_url: '',
     starter_repos: [],
   };
@@ -900,8 +1010,14 @@ function selectCompany(slug) {
   document.getElementById('bApprovals').value = String(bp.required_approvals != null ? bp.required_approvals : 1);
   document.getElementById('bGateRepo').value = bp.central_gate_repo_name || 'platform-gates';
   document.getElementById('bGateVis').value = bp.central_gate_visibility || 'public';
-  document.getElementById('bCoolifyUrl').value = bp.coolify_url || '';
   document.getElementById('bBranch').value = bp.default_branch || 'main';
+  const effProvider = (bp.deploy_provider && bp.deploy_provider !== 'none') ? bp.deploy_provider : (bp.coolify_url ? 'coolify' : 'none');
+  document.getElementById('bDeployProvider').value = effProvider;
+  document.getElementById('bDeployEndpoint').value = bp.deploy_endpoint || bp.coolify_url || '';
+  document.getElementById('bDeployEnv').value = bp.deploy_environment || 'production';
+  document.getElementById('bDeployRegion').value = bp.deploy_region || '';
+  document.getElementById('bDeployHealthUrl').value = bp.deploy_health_url || '';
+  onDeployProviderChange();
   STARTER_REPOS = JSON.parse(JSON.stringify(bp.starter_repos || []));
   renderStarterRows();
   updateBlueprintWarnings();
@@ -1033,26 +1149,87 @@ function renderContext() {
     bCCreate.style.display = ''; bCInst.style.display = 'none'; bCVerify.style.display = 'none'; bCNext.style.display = 'none';
   }
 
-  // Step 5: Secrets deep links
-  const secItems = [];
+  // Step 5: Dynamic Secrets & Variables checklist for all chosen providers
+  const secContainer = document.getElementById('secretsLinks');
+  const catalog = (STATE && STATE.deploy_providers) || {};
+  const orgProvider = (bp.deploy_provider && bp.deploy_provider !== 'none') ? bp.deploy_provider : (bp.coolify_url ? 'coolify' : 'none');
+  const deployEnv = bp.deploy_environment || 'production';
+  const rowsHtml = [];
+  const makeFillRow = (st, title, detail, repo, name, kind, envName, badgeText) => {
+    const icon = st === 'pass' ? '✓' : 'i';
+    const btn = (repo && name)
+      ? `<button type="button" class="secondary sm" style="flex-shrink:0;" data-repo="${esc(repo)}" data-name="${esc(name)}" data-kind="${esc(kind)}" data-env="${esc(envName || '')}" onclick="fillSecretForm(this)">Fill Form</button>`
+      : '';
+    const tag = badgeText ? ` <span class="badge info" style="margin-left:6px;font-size:10px;">${esc(badgeText)}</span>` : '';
+    return `<div class="check-item ${esc(st)}" style="align-items:center;justify-content:space-between;gap:10px;">`
+      + `<div style="display:flex;gap:8px;align-items:flex-start;"><strong>[${icon}]</strong><div><div><strong>${esc(title)}</strong>${tag}</div><div class="tiny">${esc(detail)}</div></div></div>`
+      + btn
+      + `</div>`;
+  };
+
   starters.filter(r => r.create_holdout).forEach(r => {
-    secItems.push({
-      status: 'info',
-      title: `HOLDOUT_TOKEN for ${ACTIVE.owner}/${r.name}`,
-      detail: `Create a 90-day Fine-Grained PAT (Contents: Read-only on ${ACTIVE.owner}/${r.name}-holdout ONLY) and save it as HOLDOUT_TOKEN in ${ACTIVE.owner}/${r.name}.`,
+    const full = `${ACTIVE.owner}/${r.name}`;
+    rowsHtml.push(makeFillRow(
+      'info',
+      `HOLDOUT_TOKEN → ${full}`,
+      `90-day Fine-Grained PAT (Contents: Read-only on ${full}-holdout ONLY).`,
+      full, 'HOLDOUT_TOKEN', 'secret', '', 'Repo Secret'
+    ));
+  });
+
+  const deployTargets = starters.length
+    ? starters.map(r => ({
+        repo: `${ACTIVE.owner}/${r.name}`,
+        provider: (!r.deploy_provider || r.deploy_provider === 'inherit') ? orgProvider : r.deploy_provider,
+      }))
+    : (orgProvider !== 'none' ? [{ repo: `${ACTIVE.owner}/<your-app>`, provider: orgProvider }] : []);
+
+  const seenProviders = new Set();
+  deployTargets.forEach(t => {
+    if (!t.provider || t.provider === 'none') return;
+    const meta = catalog[t.provider];
+    if (!meta) return;
+    seenProviders.add(t.provider);
+    (meta.secrets || []).forEach(s => {
+      rowsHtml.push(makeFillRow(
+        'info',
+        `${s.name} → ${t.repo}`,
+        `${meta.label}: ${s.description}`,
+        t.repo, s.name, 'secret', s.env_scoped ? deployEnv : '',
+        s.required ? `${deployEnv} Secret` : 'Optional Secret'
+      ));
+    });
+    (meta.variables || []).forEach(v => {
+      rowsHtml.push(makeFillRow(
+        'info',
+        `${v.name} → ${t.repo}`,
+        `${v.description}${v.default ? ' (default: ' + v.default + ')' : ''}`,
+        t.repo, v.name, 'variable', v.env_scoped ? deployEnv : '',
+        v.required ? `${deployEnv} Variable` : 'Optional Variable'
+      ));
     });
   });
-  if (bp.coolify_url) {
-    secItems.push({
-      status: 'info',
-      title: `Coolify credentials (${bp.coolify_url})`,
-      detail: 'Add COOLIFY_URL & COOLIFY_TOKEN inside the GitHub `production` environment of your app repo.',
-    });
+
+  seenProviders.forEach(pk => {
+    const hint = (catalog[pk] || {}).setup_hint;
+    if (hint) {
+      rowsHtml.push(makeFillRow('info', `Setup Tip (${pk})`, hint, '', '', '', '', 'Tip'));
+    }
+  });
+
+  if (seenProviders.size && deployTargets.length) {
+    rowsHtml.push(makeFillRow(
+      'info',
+      `ALERT_WEBHOOK_URL → ${deployTargets[0].repo}`,
+      'Optional Slack/Discord/PagerDuty webhook URL called only if build, deploy, or live probe fails.',
+      deployTargets[0].repo, 'ALERT_WEBHOOK_URL', 'secret', deployEnv, 'Optional Secret'
+    ));
   }
-  if (!secItems.length) {
-    secItems.push({ status: 'pass', title: 'No extra secrets required', detail: 'Your Blueprint has no holdout repos or Coolify URL configured. You can continue straight to Step 6.' });
+
+  if (!rowsHtml.length) {
+    rowsHtml.push(makeFillRow('pass', 'No extra secrets required', 'Your Blueprint has no holdout repos or deployment provider configured. You can continue straight to Step 6.', '', '', '', '', ''));
   }
-  renderStepsList('secretsLinks', secItems);
+  secContainer.innerHTML = rowsHtml.join('');
   if (starters.length && !document.getElementById('sRepo').value) {
     document.getElementById('sRepo').value = `${ACTIVE.owner}/${starters[0].name}`;
   }
@@ -1188,6 +1365,17 @@ async function verifyCoderScopeUI() {
   }
 }
 
+function fillSecretForm(btn) {
+  document.getElementById('sRepo').value = btn.dataset.repo || '';
+  document.getElementById('sName').value = btn.dataset.name || '';
+  document.getElementById('sKind').value = btn.dataset.kind || 'secret';
+  document.getElementById('sEnv').value = btn.dataset.env || '';
+  const valEl = document.getElementById('sValue');
+  valEl.value = '';
+  valEl.focus();
+  valEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
 async function checkGhAuthUI() {
   try {
     const res = await fetch('/api/secrets/status');
@@ -1290,7 +1478,13 @@ async function importBlueprintFile(input) {
     document.getElementById('bGateRepo').value = bp.central_gate_repo_name || 'platform-gates';
     document.getElementById('bGateVis').value = bp.central_gate_visibility || 'public';
     document.getElementById('bBranch').value = bp.default_branch || 'main';
-    document.getElementById('bCoolifyUrl').value = bp.coolify_url || '';
+    const effProvider = (bp.deploy_provider && bp.deploy_provider !== 'none') ? bp.deploy_provider : (bp.coolify_url ? 'coolify' : 'none');
+    document.getElementById('bDeployProvider').value = effProvider;
+    document.getElementById('bDeployEndpoint').value = bp.deploy_endpoint || bp.coolify_url || '';
+    document.getElementById('bDeployEnv').value = bp.deploy_environment || 'production';
+    document.getElementById('bDeployRegion').value = bp.deploy_region || '';
+    document.getElementById('bDeployHealthUrl').value = bp.deploy_health_url || '';
+    onDeployProviderChange();
     STARTER_REPOS = bp.starter_repos || [];
     renderStarterRows();
     updateBlueprintWarnings();
