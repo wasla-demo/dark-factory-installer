@@ -143,10 +143,12 @@ def provision_repository(
     holdout_repo: str | None = None,
     required_checks: list[str] | None = None,
     required_approvals: int = 1,
+    enforce_admins: bool = True,
     github_plan: str = "team",  # "free" | "team"
     scaffold_mode: str = "pr",  # "pr" | "skip"
     overwrite_files: bool = False,
     sync_labels: bool = False,
+    extra_scaffold_files: dict[str, str] | None = None,
     api_base: str = GITHUB_API_BASE,
 ) -> ProvisionReport:
     """Automate full repo onboarding, security hardening, branch protection, and read-back."""
@@ -270,6 +272,8 @@ def provision_repository(
             holdout_repo=holdout_repo,
             include_lockdown_script=False,
         )
+        if extra_scaffold_files:
+            scaffold.update(extra_scaffold_files)
         # Check which files need to be created or updated
         pending_files: list[tuple[str, str, str | None]] = []
         try:
@@ -520,7 +524,7 @@ def provision_repository(
         raise ValueError("required_approvals must be >= 0")
     protection_body = {
         "required_status_checks": {"strict": True, "contexts": checks} if checks else None,
-        "enforce_admins": True,
+        "enforce_admins": bool(enforce_admins),
         "required_linear_history": True,
         "required_pull_request_reviews": {
             "required_approving_review_count": int(required_approvals),
@@ -533,6 +537,11 @@ def provision_repository(
         "allow_deletions": False,
         "required_conversation_resolution": True,
     }
+    mode_label = (
+        "enforce_admins=true (Enterprise Strict)"
+        if enforce_admins
+        else "enforce_admins=false (Solo Owner bypass)"
+    )
     branch_protection_skipped_free_private = False
     try:
         github_request(
@@ -547,7 +556,7 @@ def provision_repository(
                 "branch-protection",
                 f"Apply branch protection on {target_branch}",
                 "pass",
-                f"Applied strict PR + approvals={required_approvals} + CODEOWNERS + enforce_admins + {len(checks)} required check(s).",
+                f"Applied strict PR + approvals={required_approvals} + CODEOWNERS + {mode_label} + {len(checks)} required check(s).",
             )
         )
     except GitHubAPIError as exc:
@@ -659,8 +668,15 @@ def provision_repository(
                     token=token,
                     api_base=api_base,
                 )
-                if not (isinstance(rb_prot, dict) and (rb_prot.get("enforce_admins") or {}).get("enabled") is True):
+                got_enforce = (
+                    (rb_prot.get("enforce_admins") or {}).get("enabled")
+                    if isinstance(rb_prot, dict)
+                    else None
+                )
+                if enforce_admins and got_enforce is not True:
                     issues.append("enforce_admins not enabled")
+                elif not enforce_admins and got_enforce is not False:
+                    issues.append("enforce_admins still enabled (expected solo_owner mode)")
                 if not (
                     isinstance(rb_prot, dict)
                     and (rb_prot.get("required_pull_request_reviews") or {}).get("require_code_owner_reviews") is True
@@ -728,7 +744,11 @@ def provision_repository(
                     "readback-verify",
                     "Read-back verify live GitHub enforcement",
                     "pass",
-                    f"Verified delete_branch_on_merge + enforce_admins + approvals={got_approvals} + CODEOWNERS + fork_pr_approval + strict + {len(got_checks)}/{len(expected_sorted)} required checks.",
+                    (
+                        f"Verified delete_branch_on_merge + enforce_admins={'true' if enforce_admins else 'false'} "
+                        f"+ approvals={got_approvals} + CODEOWNERS + fork_pr_approval + strict "
+                        f"+ {len(got_checks)}/{len(expected_sorted)} required checks."
+                    ),
                 )
             )
     except GitHubAPIError as exc:

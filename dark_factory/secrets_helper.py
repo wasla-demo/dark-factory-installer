@@ -404,12 +404,18 @@ def discover_org_profile(org: str, account_type: str = "organization") -> dict[s
             if plan_raw or two_factor_enabled is not None:
                 break
 
+    recommended_control_mode = (
+        "solo_owner"
+        if (acct_type == "personal" or len(rev.get("members") or []) <= 1)
+        else "enterprise_strict"
+    )
     return {
         **rev,
         "slug": slug,
         "github_plan": github_plan,
         "plan_raw": plan_raw or github_plan,
         "two_factor_enabled": two_factor_enabled,
+        "recommended_control_mode": recommended_control_mode,
     }
 
 

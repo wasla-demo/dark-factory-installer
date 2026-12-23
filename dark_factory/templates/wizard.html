@@ -197,11 +197,18 @@
     background: #0d1629; cursor: pointer; text-align: left; color: var(--text);
   }
   .mode-card.active { border-color: rgba(239,68,68,.65); background: rgba(239,68,68,.10); }
+  .mode-card.active-control { border-color: rgba(56,189,248,.7); background: rgba(56,189,248,.12); }
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  .kpi-card { background: #0d1629; border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .kpi-num { font-size: 22px; font-weight: 800; line-height: 1.1; }
+  .kpi-label { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+  .filter-bar { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .filter-pills { display: flex; gap: 6px; flex-wrap: wrap; }
   .progress-wrap { background: #0c1426; border: 1px solid var(--line); border-radius: 999px; height: 10px; overflow: hidden; margin-top: 8px; }
   .progress-bar { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--ok)); transition: width .35s ease; }
   .complete-card { border-color: rgba(34,197,94,.5) !important; background: linear-gradient(180deg, rgba(34,197,94,.08), var(--card)); }
   .complete-icon { width: 44px; height: 44px; border-radius: 50%; background: rgba(34,197,94,.18); border: 1px solid rgba(34,197,94,.5); color: #4ade80; display: grid; place-items: center; font-size: 22px; font-weight: 800; flex-shrink: 0; }
-  @media (max-width: 860px) { .mode-grid { grid-template-columns: 1fr; } }
+  @media (max-width: 860px) { .mode-grid { grid-template-columns: 1fr; } .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
 </style>
 </head>
 <body>
@@ -233,6 +240,9 @@
       </button>
       <button class="step-btn" data-step="verify" onclick="goStep('verify')">
         <span class="step-num">6</span> Verify &amp; Ready
+      </button>
+      <button class="step-btn" data-step="repos" onclick="goStep('repos')">
+        <span class="step-num">⊞</span> Org Repos &amp; Coverage
       </button>
       <div class="nav-sep"></div>
       <button class="step-btn danger-nav" data-step="uninstall" onclick="goStep('uninstall')">
@@ -298,6 +308,35 @@
             <a class="link-btn" href="https://github.com/settings/security" target="_blank" rel="noopener">2. Enable 2FA on Owner Account ↗</a>
             <button type="button" class="secondary sm" onclick="setOrgSetupMode('existing');loadUserOrgs(true);">3. Done? Refresh My Orgs ↻</button>
           </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+          <div class="tiny" style="font-weight:700;color:var(--text);">Control Mode (Admin Bypass &amp; Approval Policy)</div>
+          <span id="controlModeHint" class="pill info">Auto-selected by org size (override anytime)</span>
+        </div>
+        <div class="mode-grid">
+          <button type="button" class="mode-card" id="cmSolo" onclick="setControlMode('solo_owner', true)">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <strong>Solo Owner — Full Control</strong>
+              <span class="pill warn">enforce_admins: OFF</span>
+            </div>
+            <div class="tiny" style="margin-top:5px;">
+              Org Owner can edit <code>.github</code> or merge directly with zero self-approval deadlock.
+              <strong>AI Coder App &amp; regular members remain 100% blocked</strong> from <code>main</code>, workflows, and holdouts.
+            </div>
+          </button>
+          <button type="button" class="mode-card active-control" id="cmStrict" onclick="setControlMode('enterprise_strict', true)">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <strong>Enterprise Strict — Two-Person Rule</strong>
+              <span class="pill allow">enforce_admins: ON</span>
+            </div>
+            <div class="tiny" style="margin-top:5px;">
+              Nobody — including Org Owners — can bypass checks or self-approve PRs.
+              Best for teams with <strong>2+ human reviewers</strong> and strict compliance.
+            </div>
+          </button>
         </div>
       </div>
 
@@ -654,9 +693,11 @@
       <div class="card">
         <div class="actions">
           <button class="success" onclick="runVerifyFleet()">Run Full Fleet Verification ✓</button>
-          <button class="primary" onclick="exportBlueprintUI()">Export Blueprint JSON ⤓</button>
+          <button class="primary" onclick="goStep('repos')">View All Org Repos &amp; Coverage →</button>
+          <button class="secondary" onclick="exportBlueprintUI()">Export Blueprint JSON ⤓</button>
           <button class="secondary" onclick="copyAgentSnippet()">Copy Agent Git Setup</button>
         </div>
+        <div id="verifyReposLinkRow" class="tiny" style="margin-top:10px;"></div>
         <pre id="agentSnippet">Select a company to generate agent setup commands.</pre>
       </div>
 
@@ -701,6 +742,69 @@
           <div id="scaffoldOutput" style="margin-top:12px;"></div>
         </details>
       </div>
+    </section>
+
+    <!-- ORG REPOS & PROTECTION COVERAGE DASHBOARD -->
+    <section class="pane" id="pane-repos">
+      <div>
+        <h2>Org Repositories &amp; Protection Coverage</h2>
+        <p class="sub">
+          Inspect every repository in your organization — see which repos are protected, newly added, out of sync with your Control Mode,
+          or missing from the Dark Factory umbrella, and onboard new repos in 1 click.
+        </p>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div class="actions">
+            <button type="button" class="primary sm" onclick="loadOrgReposCoverage(true)">Refresh Coverage ↻</button>
+            <a id="orgReposCoderLink" class="link-btn" style="display:none;" href="#" target="_blank" rel="noopener">Manage AI Coder Repos ↗</a>
+            <a id="orgReposAdminLink" class="link-btn" style="display:none;" href="#" target="_blank" rel="noopener">Manage Admin App ↗</a>
+          </div>
+          <div id="orgReposBookmark" class="tiny"></div>
+        </div>
+        <div id="orgReposControlBar" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <div class="tiny">Select an organization to check Control Mode sync.</div>
+        </div>
+      </div>
+
+      <div class="kpi-grid" id="orgReposKpis">
+        <div class="kpi-card"><div class="kpi-num" id="kpiTotal">—</div><div class="kpi-label">Total Repos</div></div>
+        <div class="kpi-card"><div class="kpi-num" id="kpiProtected" style="color:var(--ok);">—</div><div class="kpi-label">Protected</div></div>
+        <div class="kpi-card"><div class="kpi-num" id="kpiPartial" style="color:var(--warn);">—</div><div class="kpi-label">Needs Sync / Partial</div></div>
+        <div class="kpi-card"><div class="kpi-num" id="kpiUnprotected" style="color:var(--bad);">—</div><div class="kpi-label">New / Unprotected</div></div>
+      </div>
+
+      <div id="orgReposViolationBar" class="warn-box" style="display:none;margin-top:0;border-color:rgba(239,68,68,.55);background:rgba(239,68,68,.12);color:#fecaca;"></div>
+
+      <div class="card">
+        <div class="filter-bar">
+          <div class="filter-pills" id="orgReposFilters">
+            <button type="button" class="chip active" data-filter="all" onclick="setOrgReposFilter('all')">All</button>
+            <button type="button" class="chip" data-filter="protected" onclick="setOrgReposFilter('protected')">Protected</button>
+            <button type="button" class="chip" data-filter="partial" onclick="setOrgReposFilter('partial')">Needs Sync</button>
+            <button type="button" class="chip" data-filter="unprotected" onclick="setOrgReposFilter('unprotected')">New / Unprotected</button>
+            <button type="button" class="chip" data-filter="violation" onclick="setOrgReposFilter('violation')">Violations</button>
+          </div>
+          <input id="orgReposSearch" placeholder="Filter repo name…" oninput="renderOrgReposCoverage()" style="max-width:220px;" />
+        </div>
+
+        <table class="repo-table" style="margin-top:12px;">
+          <thead>
+            <tr>
+              <th style="width:28%;">Repository</th>
+              <th style="width:14%;">Role / Stack</th>
+              <th style="width:30%;">Protection Status</th>
+              <th style="width:28%;">Action</th>
+            </tr>
+          </thead>
+          <tbody id="orgReposRows">
+            <tr><td colspan="4" class="tiny" style="padding:12px 4px;">Open this tab or click <strong>Refresh Coverage ↻</strong> to scan all organization repositories.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="orgReposActionOut" class="check-list"></div>
     </section>
 
     <!-- UNINSTALL / RESET PANEL -->
@@ -827,6 +931,7 @@ const STEP_ALIASES = {
   coder: 'coder',
   secrets: 'secrets',
   verify: 'verify',
+  repos: 'repos',
   uninstall: 'uninstall',
 };
 
@@ -857,6 +962,7 @@ function goStep(raw) {
   if (pane) pane.classList.add('active');
   if (btn) btn.classList.add('active');
   if (step === 'secrets') checkGhAuthUI();
+  if (step === 'repos' && ACTIVE) loadOrgReposCoverage(false);
   if (step === 'uninstall') {
     document.getElementById('uConfirmHint').textContent = ACTIVE ? ACTIVE.slug : 'slug';
     updateUninstallButton();
@@ -900,6 +1006,31 @@ function syncSlugFromOrg() {
 }
 
 window._USER_ORGS = null;
+window._CONTROL_MODE = 'enterprise_strict';
+window._CONTROL_MODE_TOUCHED = false;
+let ORG_REPOS_DATA = null;
+let ORG_REPOS_FILTER = 'all';
+
+function setControlMode(mode, manual = false) {
+  const normalized = mode === 'solo_owner' ? 'solo_owner' : 'enterprise_strict';
+  window._CONTROL_MODE = normalized;
+  if (manual) window._CONTROL_MODE_TOUCHED = true;
+  const soloBtn = document.getElementById('cmSolo');
+  const strictBtn = document.getElementById('cmStrict');
+  const hint = document.getElementById('controlModeHint');
+  if (soloBtn) soloBtn.classList.toggle('active-control', normalized === 'solo_owner');
+  if (strictBtn) strictBtn.classList.toggle('active-control', normalized === 'enterprise_strict');
+  if (hint) {
+    if (normalized === 'solo_owner') {
+      hint.className = 'pill warn';
+      hint.textContent = manual ? 'Selected: Solo Owner (Full Control)' : 'Auto-selected: Solo Owner (1 member)';
+    } else {
+      hint.className = 'pill allow';
+      hint.textContent = manual ? 'Selected: Enterprise Strict' : 'Auto-selected: Enterprise Strict (2+ members)';
+    }
+  }
+  updateBlueprintWarnings();
+}
 
 function setOrgSetupMode(mode) {
   const isCreate = mode === 'create';
@@ -943,6 +1074,8 @@ async function pickExistingOrg(name, accountType) {
   document.getElementById('bOrg').value = name;
   document.getElementById('bAccountType').value = normType;
   document.getElementById('bPlan').value = 'free';
+  setControlMode('enterprise_strict', false);
+  window._CONTROL_MODE_TOUCHED = false;
   document.getElementById('bGateRepo').value = 'platform-gates';
   document.getElementById('bGateVis').value = 'public';
   document.getElementById('bBranch').value = 'main';
@@ -988,6 +1121,9 @@ async function pickExistingOrg(name, accountType) {
       document.getElementById('bPlan').value = data.github_plan;
       if (data.github_plan === 'free') document.getElementById('bGateVis').value = 'public';
     }
+    if (!window._CONTROL_MODE_TOUCHED && (data.recommended_control_mode === 'solo_owner' || data.recommended_control_mode === 'enterprise_strict')) {
+      setControlMode(data.recommended_control_mode, false);
+    }
     window._REVIEWER_DISCOVERY = data;
     const ownersInput = document.getElementById('bOwners');
     const suggested = Array.isArray(data.suggested) ? data.suggested : [];
@@ -1002,6 +1138,7 @@ async function pickExistingOrg(name, accountType) {
     if (suggested.length) parts.push(`CODEOWNERS: ${suggested.join(' ')}`);
     if (data.two_factor_enabled === true) parts.push('2FA: ON');
     else if (data.two_factor_enabled === false) parts.push('2FA: OFF');
+    parts.push(`mode: ${window._CONTROL_MODE === 'solo_owner' ? 'Solo Owner' : 'Enterprise Strict'}`);
     showBanner(`Auto-filled '${name}' (${parts.join(' · ')}) — review and click Save Blueprint.`, 'ok');
   } catch (err) {
     if (seq !== window._ORG_INFO_SEQ) return;
@@ -1216,6 +1353,7 @@ function collectBlueprint() {
     org_name: document.getElementById('bOrg').value.trim(),
     account_type: document.getElementById('bAccountType').value,
     github_plan: document.getElementById('bPlan').value,
+    control_mode: window._CONTROL_MODE || 'enterprise_strict',
     codeowners,
     required_approvals: parseInt(document.getElementById('bApprovals').value || '1', 10),
     central_gate_repo_name: document.getElementById('bGateRepo').value.trim() || 'platform-gates',
@@ -1243,8 +1381,8 @@ function collectBlueprint() {
 function updateBlueprintWarnings() {
   const bp = collectBlueprint();
   const warns = [];
-  if (bp.required_approvals >= 1 && bp.codeowners.length < 2) {
-    warns.push('Only 1 CODEOWNER handle entered with approvals >= 1. Add a second reviewer handle to avoid self-approval deadlock on human PRs.');
+  if (bp.control_mode !== 'solo_owner' && bp.required_approvals >= 1 && bp.codeowners.length < 2) {
+    warns.push('Only 1 CODEOWNER handle entered with approvals >= 1 in Enterprise Strict mode. Add a second reviewer handle (or switch to Solo Owner mode) to avoid self-approval deadlock on human PRs.');
   }
   if (bp.github_plan === 'free' && bp.central_gate_visibility === 'private') {
     warns.push(`GitHub Free does not enforce branch protection on private '${bp.central_gate_repo_name}'. Use Public or GitHub Team.`);
@@ -1265,6 +1403,14 @@ function updateBlueprintWarnings() {
 
 function _clearTransientPanels() {
   UNINSTALL_REPOS = [];
+  ORG_REPOS_DATA = null;
+  ORG_REPOS_FILTER = 'all';
+  const orgRows = document.getElementById('orgReposRows');
+  if (orgRows) orgRows.innerHTML = '<tr><td colspan="4" class="tiny" style="padding:12px 4px;">Open this tab or click <strong>Refresh Coverage ↻</strong> to scan all organization repositories.</td></tr>';
+  const orgOut = document.getElementById('orgReposActionOut');
+  if (orgOut) orgOut.innerHTML = '';
+  const vBar = document.getElementById('orgReposViolationBar');
+  if (vBar) vBar.style.display = 'none';
   document.getElementById('uConfirmSlug').value = '';
   document.getElementById('sRepo').value = '';
   document.getElementById('mRepo').value = '';
@@ -1294,6 +1440,8 @@ function startNewOrg() {
   document.getElementById('bOwners').dataset.autoFilled = '';
   document.getElementById('bApprovals').value = '1';
   document.getElementById('bPlan').value = 'free';
+  setControlMode('enterprise_strict', false);
+  window._CONTROL_MODE_TOUCHED = false;
   document.getElementById('bAccountType').value = 'organization';
   document.getElementById('bGateRepo').value = 'platform-gates';
   document.getElementById('bGateVis').value = 'public';
@@ -1354,6 +1502,7 @@ function selectCompany(slug) {
   document.getElementById('bOrg').value = bp.org_name || '';
   document.getElementById('bAccountType').value = bp.account_type || 'organization';
   document.getElementById('bPlan').value = bp.github_plan || 'free';
+  setControlMode(bp.control_mode || ACTIVE.control_mode || 'enterprise_strict', true);
   document.getElementById('bOwners').value = (bp.codeowners || []).join(' ');
   document.getElementById('bApprovals').value = String(bp.required_approvals != null ? bp.required_approvals : 1);
   document.getElementById('bGateRepo').value = bp.central_gate_repo_name || 'platform-gates';
@@ -1505,7 +1654,8 @@ function renderContext() {
     return;
   }
 
-  meta.innerHTML = `<div><strong>${esc(ACTIVE.owner)}</strong> (${esc(ACTIVE.github_plan || 'free')})</div>`
+  const cmLabel = (ACTIVE.blueprint && ACTIVE.blueprint.control_mode === 'solo_owner') || ACTIVE.control_mode === 'solo_owner' ? 'Solo Owner' : 'Enterprise Strict';
+  meta.innerHTML = `<div><strong>${esc(ACTIVE.owner)}</strong> (${esc(ACTIVE.github_plan || 'free')} · ${esc(cmLabel)})</div>`
     + `<div>Admin: ${ACTIVE.admin_app_id ? '✓ ' + esc(ACTIVE.admin_app_id) : '—'} · Coder: ${ACTIVE.app_id ? '✓ ' + esc(ACTIVE.app_id) : '—'}</div>`
     + (ACTIVE.admin_key_exposed_in_home ? '<div style="color:#fcd34d;margin-top:4px;">⚠ Admin key unsealed in $HOME (optional: run seal-admin-key)</div>' : '');
 
@@ -1551,6 +1701,8 @@ function renderContext() {
   if (ACTIVE.central_gate_ref) {
     previewHtml += `<div style="margin-top:8px;color:#86efac;">Current pinned SHA: <code>${esc(ACTIVE.central_gate_ref)}</code></div>`;
   }
+  const bpMode = bp.control_mode || ACTIVE.control_mode || 'enterprise_strict';
+  previewHtml += `<div style="margin-top:6px;">Control Mode: <span class="pill ${bpMode === 'solo_owner' ? 'warn' : 'allow'}">${bpMode === 'solo_owner' ? 'Solo Owner (enforce_admins: OFF)' : 'Enterprise Strict (enforce_admins: ON)'}</span></div>`;
   document.getElementById('bootstrapPreview').innerHTML = previewHtml;
 
   // Step 4: Coder App & explicit green/red guide
@@ -1732,6 +1884,15 @@ eval "$(./dark-factory token --company ${ACTIVE.slug} --repo ${sampleRepo} --exp
 git config credential.helper "!$(pwd)/dark-factory git-credential --company ${ACTIVE.slug}"`;
   if (!document.getElementById('mCentral').value) document.getElementById('mCentral').value = gateFull;
   if (!document.getElementById('mOwners').value) document.getElementById('mOwners').value = (bp.codeowners || []).join(' ');
+  const directReposUrl = `${window.location.origin}/?step=repos&company=${encodeURIComponent(ACTIVE.slug)}`;
+  const verifyReposRow = document.getElementById('verifyReposLinkRow');
+  if (verifyReposRow) {
+    verifyReposRow.innerHTML = `Direct org coverage link (bookmark anytime): <a href="${esc(directReposUrl)}" style="color:#7dd3fc;"><code>${esc(directReposUrl)}</code></a>`;
+  }
+  const bmEl = document.getElementById('orgReposBookmark');
+  if (bmEl) {
+    bmEl.innerHTML = `Bookmark: <code>${esc(directReposUrl)}</code>`;
+  }
   renderShowcaseTour('bootstrapTourCard', st.showcase || null);
   renderShowcaseTour('verifyTourCard', st.showcase || null);
 }
@@ -2038,6 +2199,7 @@ async function importBlueprintFile(input) {
     syncSlugFromOrg();
     document.getElementById('bAccountType').value = bp.account_type || 'organization';
     document.getElementById('bPlan').value = bp.github_plan || 'free';
+    setControlMode(bp.control_mode || 'enterprise_strict', Boolean(bp.control_mode));
     document.getElementById('bOwners').value = (bp.codeowners || []).join(' ');
     document.getElementById('bApprovals').value = String(bp.required_approvals != null ? bp.required_approvals : 1);
     document.getElementById('bGateRepo').value = bp.central_gate_repo_name || 'platform-gates';
@@ -2126,6 +2288,248 @@ async function previewScaffold() {
     out.innerHTML = Object.entries(data.files || {}).map(([p, c]) =>
       `<details style="margin-top:8px;"><summary><code>${esc(p)}</code></summary><pre>${esc(c)}</pre></details>`
     ).join('');
+  } catch (err) {
+    showBanner(err.message, 'bad');
+  }
+}
+
+async function loadOrgReposCoverage(showFeedback = false) {
+  if (!ACTIVE) {
+    if (showFeedback) showBanner('Select an organization first.', 'warn');
+    return;
+  }
+  const tbody = document.getElementById('orgReposRows');
+  if (tbody) tbody.innerHTML = '<tr><td colspan="4" class="tiny" style="padding:12px 4px;">Scanning all repositories in <strong>' + esc(ACTIVE.owner) + '</strong>…</td></tr>';
+  try {
+    const res = await fetch(`/api/org/repos?company=${encodeURIComponent(ACTIVE.slug)}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    ORG_REPOS_DATA = data;
+    renderOrgReposCoverage();
+    if (showFeedback) {
+      const s = data.summary || {};
+      showBanner(`Scanned ${s.total || 0} repo(s): ${s.protected || 0} protected, ${s.partial || 0} partial, ${s.unprotected || 0} unprotected.`, s.violation ? 'bad' : 'ok');
+    }
+  } catch (err) {
+    if (tbody) tbody.innerHTML = `<tr><td colspan="4" class="tiny" style="padding:12px 4px;color:#fca5a5;">Failed to scan repos: ${esc(err.message)}</td></tr>`;
+    if (showFeedback) showBanner(err.message, 'bad');
+  }
+}
+
+function setOrgReposFilter(filter) {
+  ORG_REPOS_FILTER = filter || 'all';
+  document.querySelectorAll('#orgReposFilters .chip').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.filter === ORG_REPOS_FILTER);
+  });
+  renderOrgReposCoverage();
+}
+
+function renderOrgReposCoverage() {
+  const data = ORG_REPOS_DATA;
+  if (!data) return;
+  const s = data.summary || {};
+  document.getElementById('kpiTotal').textContent = String(s.total || 0);
+  document.getElementById('kpiProtected').textContent = String(s.protected || 0);
+  document.getElementById('kpiPartial').textContent = String(s.partial || 0);
+  document.getElementById('kpiUnprotected').textContent = String(s.unprotected || 0);
+
+  const safeHref = (u) => (u && String(u).startsWith('https://')) ? String(u) : '';
+  const coderLink = document.getElementById('orgReposCoderLink');
+  if (coderLink) {
+    if (safeHref(data.coder_manage_url)) { coderLink.href = data.coder_manage_url; coderLink.style.display = ''; }
+    else coderLink.style.display = 'none';
+  }
+  const adminLink = document.getElementById('orgReposAdminLink');
+  if (adminLink) {
+    if (safeHref(data.admin_manage_url)) { adminLink.href = data.admin_manage_url; adminLink.style.display = ''; }
+    else adminLink.style.display = 'none';
+  }
+
+  const cm = data.control_mode === 'solo_owner' ? 'solo_owner' : 'enterprise_strict';
+  const altMode = cm === 'solo_owner' ? 'enterprise_strict' : 'solo_owner';
+  const altLabel = altMode === 'solo_owner' ? 'Switch to Solo Owner (OFF)' : 'Switch to Enterprise Strict (ON)';
+  const ctrlBar = document.getElementById('orgReposControlBar');
+  if (ctrlBar) {
+    const driftCount = (data.repos || []).filter(r => r.policy_drift).length;
+    ctrlBar.innerHTML =
+      `<div><strong style="font-size:13px;">Active Control Mode:</strong> `
+      + `<span class="pill ${cm === 'solo_owner' ? 'warn' : 'allow'}">${cm === 'solo_owner' ? 'Solo Owner (enforce_admins: OFF)' : 'Enterprise Strict (enforce_admins: ON)'}</span>`
+      + (driftCount ? ` <span class="pill warn">${driftCount} repo(s) out of sync</span>` : '')
+      + `</div>`
+      + `<div class="actions">`
+      + (driftCount ? `<button type="button" class="primary sm" data-mode="${esc(cm)}" onclick="syncControlModeUI(this.dataset.mode)">Sync ${driftCount} Repo(s) ↻</button>` : '')
+      + `<button type="button" class="secondary sm" data-mode="${esc(altMode)}" onclick="syncControlModeUI(this.dataset.mode)">${esc(altLabel)}</button>`
+      + `</div>`;
+  }
+
+  const vBar = document.getElementById('orgReposViolationBar');
+  if (vBar) {
+    if ((s.violation || 0) > 0) {
+      vBar.style.display = 'block';
+      vBar.innerHTML = `<strong>⚠ ${s.violation} Scope Violation(s) Detected:</strong> AI Coder App has access to a protected control-plane or holdout repository. Remove it in <strong>Manage AI Coder Repos ↗</strong> immediately.`;
+    } else {
+      vBar.style.display = 'none';
+      vBar.innerHTML = '';
+    }
+  }
+
+  const q = (document.getElementById('orgReposSearch').value || '').trim().toLowerCase();
+  const filtered = (data.repos || []).filter(r => {
+    if (ORG_REPOS_FILTER !== 'all' && r.status !== ORG_REPOS_FILTER) return false;
+    if (q && !String(r.repo || '').toLowerCase().includes(q) && !String(r.role || '').toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const tbody = document.getElementById('orgReposRows');
+  if (!filtered.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="tiny" style="padding:12px 4px;">No repositories match this filter.</td></tr>';
+    return;
+  }
+
+  const roleLabels = {
+    central_gates: ['Control Plane', 'warn'],
+    org_health: ['Org Templates', 'warn'],
+    holdout: ['Holdout', 'deny'],
+    showcase: ['Showcase', 'info'],
+    app: ['App Repo', 'allow'],
+  };
+  const statusBadge = {
+    protected: 'ok',
+    partial: 'warn',
+    unprotected: 'bad',
+    violation: 'bad',
+    archived: 'info',
+  };
+
+  tbody.innerHTML = filtered.map((r, idx) => {
+    const [rLbl, rCls] = roleLabels[r.role] || ['App Repo', 'allow'];
+    const sCls = statusBadge[r.status] || 'info';
+    const stackTxt = r.detected_stack && r.detected_stack !== 'auto' ? ` · ${r.detected_stack}` : '';
+    const coderPill = r.coder_has_access
+      ? `<span class="pill ${(r.role === 'central_gates' || r.role === 'org_health' || r.role === 'holdout') ? 'deny' : 'info'}" style="font-size:10px;">AI Coder: ON</span>`
+      : '';
+    const enfPill = r.branch_protected && r.enforce_admins !== null
+      ? `<span class="pill ${r.policy_drift ? 'warn' : 'allow'}" style="font-size:10px;">admin bypass: ${r.enforce_admins ? 'BLOCKED' : 'OWNER OK'}</span>`
+      : '';
+    const newPill = r.is_new ? `<span class="pill info" style="font-size:10px;">NEW</span>` : '';
+
+    let actionHtml = '';
+    if (r.status === 'violation' && safeHref(data.coder_manage_url)) {
+      actionHtml = `<a class="link-btn" href="${esc(data.coder_manage_url)}" target="_blank" rel="noopener">Fix Coder Scope ↗</a>`;
+    } else if (r.status === 'archived') {
+      actionHtml = `<span class="tiny">Read-only</span>`;
+    } else if ((r.role === 'app' || r.role === 'showcase') && (r.status === 'unprotected' || r.status === 'partial')) {
+      const defTier = r.detected_tier || r.recommended_tier || '2';
+      actionHtml =
+        `<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">`
+        + `<select id="orTier_${idx}" style="width:auto;padding:4px 6px;font-size:11.5px;">`
+        + `<option value="1" ${defTier === '1' ? 'selected' : ''}>T1</option>`
+        + `<option value="2" ${defTier === '2' ? 'selected' : ''}>T2</option>`
+        + `<option value="3" ${defTier === '3' ? 'selected' : ''}>T3</option>`
+        + `</select>`
+        + (r.has_holdout_repo ? '' : `<label class="tiny" style="display:flex;align-items:center;gap:3px;margin:0;cursor:pointer;"><input type="checkbox" id="orHold_${idx}" style="width:auto;" ${defTier === '1' ? 'checked' : ''} />Holdout</label>`)
+        + `<button type="button" class="success sm" data-repo="${esc(r.repo)}" data-idx="${idx}" onclick="onboardOrgRepoUI(this)">Protect &amp; Onboard ⚡</button>`
+        + (r.policy_drift ? `<button type="button" class="secondary sm" data-mode="${esc(cm)}" onclick="syncControlModeUI(this.dataset.mode)">Sync Mode</button>` : '')
+        + `</div>`;
+    } else if (r.policy_drift) {
+      actionHtml = `<button type="button" class="primary sm" data-mode="${esc(cm)}" onclick="syncControlModeUI(this.dataset.mode)">Sync Mode ↻</button>`;
+    } else {
+      const auditTier = r.detected_tier || (r.role === 'central_gates' || r.role === 'org_health' ? '3' : '1');
+      actionHtml =
+        `<div class="actions" style="gap:6px;">`
+        + `<button type="button" class="secondary sm" data-repo="${esc(r.repo)}" data-tier="${esc(auditTier)}" onclick="auditOrgRepoRowUI(this)">Audit</button>`
+        + (safeHref(r.settings_branches_url) ? `<a class="link-btn" style="padding:4px 8px;font-size:11.5px;" href="${esc(r.settings_branches_url)}" target="_blank" rel="noopener">Branches ↗</a>` : '')
+        + `</div>`;
+    }
+
+    const repoHref = safeHref(r.html_url);
+    return `<tr>
+      <td>
+        ${repoHref ? `<a href="${esc(repoHref)}" target="_blank" rel="noopener" style="color:#7dd3fc;text-decoration:none;"><code>${esc(r.repo)}</code></a>` : `<code>${esc(r.repo)}</code>`}
+        <div class="tiny">${r.private ? 'Private' : 'Public'} · <code>${esc(r.default_branch)}</code> ${newPill} ${coderPill}</div>
+      </td>
+      <td>
+        <span class="pill ${esc(rCls)}">${esc(rLbl)}</span>
+        <div class="tiny" style="margin-top:2px;">${esc(r.detected_stack || 'auto')}${esc(r.detected_tier ? ' · T' + r.detected_tier : '')}</div>
+      </td>
+      <td>
+        <span class="badge ${esc(sCls)}">${esc(r.status_label || r.status)}</span> ${enfPill}
+        <div class="tiny" style="margin-top:3px;">${esc((r.reasons || []).join(' '))}</div>
+      </td>
+      <td>${actionHtml}</td>
+    </tr>`;
+  }).join('');
+}
+
+async function onboardOrgRepoUI(btn) {
+  if (!ACTIVE) return;
+  const repo = btn.dataset.repo || '';
+  const idx = btn.dataset.idx;
+  const tierEl = document.getElementById(`orTier_${idx}`);
+  const holdEl = document.getElementById(`orHold_${idx}`);
+  const tier = tierEl ? tierEl.value : '2';
+  const createHoldout = holdEl ? Boolean(holdEl.checked) : false;
+  btn.disabled = true;
+  btn.textContent = 'Onboarding…';
+  clearBanner();
+  try {
+    const data = await apiPost('/api/org/repos/onboard', {
+      company: ACTIVE.slug,
+      repo,
+      tier,
+      create_holdout: createHoldout,
+      sync_labels: true,
+    });
+    renderStepsList('orgReposActionOut', data.steps || []);
+    const out = document.getElementById('orgReposActionOut');
+    const extras = [];
+    if (data.pull_request_url && String(data.pull_request_url).startsWith('https://')) {
+      extras.push(`<a class="link-btn" href="${esc(data.pull_request_url)}" target="_blank" rel="noopener">Open Onboarding PR ↗</a>`);
+    }
+    if (data.coder_manage_url && String(data.coder_manage_url).startsWith('https://')) {
+      extras.push(`<a class="link-btn" href="${esc(data.coder_manage_url)}" target="_blank" rel="noopener">Grant AI Coder Access ↗</a>`);
+    }
+    if (extras.length && out) {
+      out.insertAdjacentHTML('afterbegin', `<div class="check-item pass"><strong>[✓]</strong><div><div><strong>${esc(repo)} onboarded (Tier ${esc(tier)})</strong></div><div class="actions" style="margin-top:6px;">${extras.join('')}</div></div></div>`);
+    }
+    showBanner(data.passed ? `${repo} protected & onboarded (Tier ${tier})!` : `${repo} finished with warnings — inspect below.`, data.passed ? 'ok' : 'warn');
+    await loadOrgReposCoverage(false);
+  } catch (err) {
+    showBanner(err.message, 'bad');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Protect & Onboard ⚡';
+  }
+}
+
+async function syncControlModeUI(mode) {
+  if (!ACTIVE) return;
+  clearBanner();
+  try {
+    const data = await apiPost('/api/org/repos/sync-control-mode', {
+      company: ACTIVE.slug,
+      control_mode: mode,
+    });
+    if (data.companies) {
+      STATE.companies = data.companies;
+      populateCompanies(ACTIVE.slug);
+    }
+    showBanner(data.detail || `Synced control mode: ${mode}.`, data.passed ? 'ok' : 'warn');
+    await loadOrgReposCoverage(false);
+  } catch (err) {
+    showBanner(err.message, 'bad');
+  }
+}
+
+async function auditOrgRepoRowUI(btn) {
+  if (!ACTIVE) return;
+  const repo = btn.dataset.repo || '';
+  const tier = btn.dataset.tier || '1';
+  clearBanner();
+  try {
+    const data = await apiPost('/api/audit', { company: ACTIVE.slug, repo, tier });
+    renderStepsList('orgReposActionOut', data.items || []);
+    showBanner(`Audit ${repo}: ${data.score}/${data.total} checks passed.`, data.score === data.total ? 'ok' : 'warn');
   } catch (err) {
     showBanner(err.message, 'bad');
   }

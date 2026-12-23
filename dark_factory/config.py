@@ -22,6 +22,7 @@ REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 VALID_TIERS = ("1", "2", "3")
 VALID_VISIBILITIES = ("public", "private")
 VALID_PLANS = ("free", "team")
+VALID_CONTROL_MODES = ("solo_owner", "enterprise_strict")
 VALID_TEMPLATES = (
     "empty-hardened",
     "rust-axum",
@@ -245,6 +246,7 @@ class OrgBlueprint:
     org_name: str
     account_type: str = "organization"  # "organization" | "personal"
     github_plan: str = "free"  # "free" | "team"
+    control_mode: str = "enterprise_strict"  # "solo_owner" | "enterprise_strict"
     codeowners: list[str] = field(default_factory=list)
     required_approvals: int = 1
     fork_pr_policy: str = "all_external_contributors"
@@ -275,6 +277,10 @@ class OrgBlueprint:
     showcase_repo_name: str = "df-role-model-demo"
     showcase_stack: str = "python-fastapi"
 
+    @property
+    def enforce_admins(self) -> bool:
+        return self.control_mode != "solo_owner"
+
     def showcase_spec(self) -> StarterRepoSpec | None:
         if not self.enable_showcase_repo:
             return None
@@ -298,6 +304,9 @@ class OrgBlueprint:
             raise ValueError("account_type must be 'organization' or 'personal'.")
         if self.github_plan not in VALID_PLANS:
             raise ValueError("github_plan must be 'free' or 'team'.")
+        self.control_mode = (self.control_mode or "enterprise_strict").strip().lower()
+        if self.control_mode not in VALID_CONTROL_MODES:
+            raise ValueError(f"control_mode must be one of {VALID_CONTROL_MODES}.")
         if self.central_gate_visibility not in VALID_VISIBILITIES:
             raise ValueError("central_gate_visibility must be 'public' or 'private'.")
         self.central_gate_repo_name = validate_repo_name(self.central_gate_repo_name)
@@ -312,7 +321,7 @@ class OrgBlueprint:
             normalized_owners.append(h if h.startswith("@") else f"@{h}")
         self.codeowners = normalized_owners or [f"@{self.org_name}"]
 
-        if self.required_approvals >= 1 and len(self.codeowners) < 2:
+        if self.enforce_admins and self.required_approvals >= 1 and len(self.codeowners) < 2:
             warnings.append(
                 "Only 1 CODEOWNER handle configured with required_approvals >= 1. "
                 "Add a second human reviewer or team (e.g. @org/reviewers) to avoid self-approval deadlocks on human-authored PRs."
@@ -454,6 +463,7 @@ class OrgBlueprint:
             "org_name": self.org_name,
             "account_type": self.account_type,
             "github_plan": self.github_plan,
+            "control_mode": self.control_mode,
             "codeowners": list(self.codeowners),
             "required_approvals": int(self.required_approvals),
             "fork_pr_policy": self.fork_pr_policy,
@@ -559,6 +569,7 @@ class CompanyProfile:
     blueprint: dict[str, Any] | None = None
     bootstrap_state: dict[str, Any] = field(default_factory=dict)
     github_plan: str = "free"
+    control_mode: str = "enterprise_strict"
     required_approvals: int = 1
     admin_repository_selection: str | None = None
     coder_repository_selection: str | None = None
@@ -610,6 +621,7 @@ def export_blueprint(profile: CompanyProfile) -> dict[str, Any]:
         org_name=profile.owner,
         account_type=profile.account_type,
         github_plan=profile.github_plan if profile.github_plan in VALID_PLANS else "free",
+        control_mode=profile.control_mode if profile.control_mode in VALID_CONTROL_MODES else "enterprise_strict",
         codeowners=list(profile.default_codeowners or [f"@{profile.owner}"]),
         required_approvals=int(profile.required_approvals),
         central_gate_repo_name=gate_name,

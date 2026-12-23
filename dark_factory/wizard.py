@@ -22,6 +22,7 @@ from typing import Any
 
 from .config import (
     DEPLOY_PROVIDER_CATALOG,
+    VALID_CONTROL_MODES,
     CompanyProfile,
     ConfigStore,
     OrgBlueprint,
@@ -40,11 +41,25 @@ from .github_app import (
     manifest_registration_url,
     mint_installation_token,
 )
-from .onboard import TIERS, audit_repository, build_scaffold_files, write_scaffold_to_directory
-from .org_bootstrap import bootstrap_organization, verify_coder_scope
-from .projects import audit_org_security_posture
+from .onboard import (
+    TIERS,
+    audit_repository,
+    build_scaffold_files,
+    required_checks_for_tier,
+    write_scaffold_to_directory,
+)
+from .org_bootstrap import (
+    PR_GOVERNANCE_REQUIRED_CHECK,
+    _render_pr_governance_caller,
+    _render_project_sync_caller,
+    bootstrap_holdout_repo,
+    bootstrap_organization,
+    verify_coder_scope,
+)
+from .projects import audit_org_security_posture, sync_repo_milestones
 from .proof import run_security_proof
 from .provision import provision_repository, resolve_central_gate_sha
+from .repos_coverage import scan_org_repo_coverage, sync_control_mode_for_org
 from .secrets_helper import (
     check_gh_auth,
     discover_org_profile,
@@ -510,6 +525,70 @@ def make_handler(wizard_state: WizardState):
                 self._send_json(job)
                 return
 
+            if parsed.path == "/api/org/repos":
+                slug_raw = (qs.get("company") or [""])[0]
+                if not slug_raw:
+                    self._send_json({"error": "company query parameter is required"}, status=400)
+                    return
+                try:
+                    slug = validate_slug(slug_raw)
+                    profile = wizard_state.store.load_profile(slug)
+                    # Best-effort refresh of AI Coder App repos so violation badges stay fresh.
+                    if (
+                        profile.app_id
+                        and profile.installation_id
+                        and wizard_state.store.has_private_key(slug)
+                    ):
+                        try:
+                            profile = wizard_state.sync_company_installation(slug)
+                        except Exception:
+                            pass
+                    admin_key, key_loc = wizard_state.store.resolve_admin_key_path(slug)
+                    if key_loc == "sealed_unreadable":
+                        raise ValueError(
+                            f"Owner Provisioner key is sealed under {wizard_state.store.sealed_admin_key_path(slug)}. "
+                            "Cannot scan org repos from unprivileged Wizard."
+                        )
+                    if not profile.admin_app_id or admin_key is None:
+                        raise ValueError(
+                            f"Company {slug!r} has no Owner Provisioner App yet. Complete Step 2 first."
+                        )
+                    if not profile.admin_installation_id:
+                        profile = wizard_state.sync_admin_installation(slug)
+                    if not profile.admin_installation_id:
+                        raise ValueError("Owner Provisioner App is not installed yet.")
+                    minted = mint_installation_token(
+                        profile.admin_app_id,
+                        admin_key,
+                        profile.admin_installation_id,
+                        api_base=wizard_state.api_base,
+                    )
+                    profile.admin_repository_selection = minted.repository_selection
+                    coverage = scan_org_repo_coverage(
+                        profile=profile,
+                        token=minted.token,
+                        api_base=wizard_state.api_base,
+                    )
+                    coverage["coder_manage_url"] = (
+                        WizardState._manage_installation_url(
+                            profile.owner, profile.account_type, profile.installation_id
+                        )
+                        or (
+                            f"https://github.com/apps/{profile.app_slug}/installations/new"
+                            if profile.app_slug
+                            else None
+                        )
+                    )
+                    coverage["admin_manage_url"] = WizardState._manage_installation_url(
+                        profile.owner, profile.account_type, profile.admin_installation_id
+                    )
+                    self._send_json(coverage)
+                except GitHubAPIError as exc:
+                    self._send_json({"error": str(exc)}, status=exc.status)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
             if parsed.path == "/api/secrets/status":
                 self._send_json(check_gh_auth())
                 return
@@ -687,6 +766,7 @@ def make_handler(wizard_state: WizardState):
                     profile.owner = bp.org_name
                     profile.account_type = bp.account_type
                     profile.github_plan = bp.github_plan
+                    profile.control_mode = bp.control_mode
                     profile.required_approvals = bp.required_approvals
                     profile.default_codeowners = list(bp.codeowners)
                     profile.central_gate_repo = f"{bp.org_name}/{bp.central_gate_repo_name}"
@@ -1171,6 +1251,198 @@ def make_handler(wizard_state: WizardState):
                     self._send_json({"error": str(exc)}, status=400)
                 return
 
+            if parsed.path == "/api/org/repos/onboard":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    repo = str(body.get("repo", "")).strip()
+                    tier = str(body.get("tier", "2")).strip()
+                    create_holdout = bool(body.get("create_holdout", False))
+                    sync_labels_flag = bool(body.get("sync_labels", True))
+                    lock_only = bool(body.get("lock_only", False))
+                    if "/" not in repo:
+                        raise ValueError("repo must be in owner/name format.")
+                    if tier not in TIERS:
+                        raise ValueError(f"Unknown tier {tier!r}; expected one of {sorted(TIERS)}.")
+
+                    profile = wizard_state.store.load_profile(slug)
+                    bp = (
+                        OrgBlueprint.from_dict(profile.blueprint)
+                        if profile.blueprint
+                        else OrgBlueprint(
+                            org_name=profile.owner,
+                            account_type=profile.account_type,
+                            github_plan=profile.github_plan,
+                            control_mode=profile.control_mode,
+                            codeowners=list(profile.default_codeowners or [f"@{profile.owner}"]),
+                            required_approvals=profile.required_approvals,
+                        )
+                    )
+                    admin_key, key_loc = wizard_state.store.resolve_admin_key_path(slug)
+                    if key_loc == "sealed_unreadable":
+                        raise ValueError(
+                            f"Owner Provisioner key is sealed under {wizard_state.store.sealed_admin_key_path(slug)}."
+                        )
+                    if not profile.admin_app_id or admin_key is None:
+                        raise ValueError(
+                            f"Company {slug!r} has no Owner Provisioner App yet. Complete Step 2 first."
+                        )
+                    if not profile.admin_installation_id:
+                        profile = wizard_state.sync_admin_installation(slug)
+                    if not profile.admin_installation_id:
+                        raise ValueError("Owner Provisioner App is not installed yet.")
+
+                    mint_repos = None if create_holdout else [repo]
+                    minted = mint_installation_token(
+                        profile.admin_app_id,
+                        admin_key,
+                        profile.admin_installation_id,
+                        repositories=mint_repos,
+                        api_base=wizard_state.api_base,
+                    )
+                    repo_owner, repo_name = repo.split("/", 1)
+                    holdout_result: dict[str, Any] | None = None
+                    holdout_repo_full: str | None = None
+                    if create_holdout:
+                        holdout_result = bootstrap_holdout_repo(
+                            org=repo_owner,
+                            app_name=repo_name,
+                            blueprint=bp,
+                            token=minted.token,
+                            api_base=wizard_state.api_base,
+                        )
+                        holdout_repo_full = holdout_result["repo"]
+
+                    central_gate_repo = (
+                        profile.central_gate_repo
+                        or f"{bp.org_name}/{bp.central_gate_repo_name}"
+                    )
+                    resolved_ref = resolve_central_gate_sha(
+                        central_gate_repo,
+                        requested_ref=profile.central_gate_ref or "main",
+                        token=minted.token,
+                        api_base=wizard_state.api_base,
+                    )
+                    extra_files: dict[str, str] = {}
+                    if not lock_only:
+                        if bp.enable_pr_governance:
+                            extra_files[".github/workflows/pr-governance.yml"] = (
+                                _render_pr_governance_caller(
+                                    central_gate_repo=central_gate_repo,
+                                    central_gate_ref=resolved_ref,
+                                    max_lines=int(bp.max_pr_lines),
+                                    max_files=int(bp.max_pr_files),
+                                )
+                            )
+                        proj_url = (profile.bootstrap_state or {}).get("project_url")
+                        if proj_url and str(proj_url).strip():
+                            extra_files[".github/workflows/project-sync.yml"] = (
+                                _render_project_sync_caller(
+                                    central_gate_repo=central_gate_repo,
+                                    central_gate_ref=resolved_ref,
+                                    project_url=str(proj_url).strip(),
+                                )
+                            )
+
+                    checks = required_checks_for_tier(tier, central_gate_repo=central_gate_repo)
+                    if bp.enable_pr_governance and tier in ("1", "2"):
+                        checks.append(PR_GOVERNANCE_REQUIRED_CHECK)
+
+                    report = provision_repository(
+                        repo=repo,
+                        token=minted.token,
+                        tier=tier,
+                        codeowners=list(bp.codeowners or profile.default_codeowners or [f"@{repo_owner}"]),
+                        central_gate_repo=central_gate_repo,
+                        central_gate_ref=resolved_ref,
+                        holdout_repo=holdout_repo_full,
+                        required_checks=checks,
+                        required_approvals=bp.required_approvals,
+                        enforce_admins=bp.enforce_admins,
+                        github_plan=bp.github_plan,
+                        scaffold_mode="skip" if lock_only else "pr",
+                        sync_labels=sync_labels_flag,
+                        extra_scaffold_files=extra_files or None,
+                        api_base=wizard_state.api_base,
+                    )
+                    milestones_res: dict[str, Any] | None = None
+                    if bp.enable_milestones:
+                        milestones_res = sync_repo_milestones(
+                            repo=repo, token=minted.token, api_base=wizard_state.api_base
+                        )
+                    coder_manage_url = (
+                        WizardState._manage_installation_url(
+                            profile.owner, profile.account_type, profile.installation_id
+                        )
+                        or (
+                            f"https://github.com/apps/{profile.app_slug}/installations/new"
+                            if profile.app_slug
+                            else None
+                        )
+                    )
+                    self._send_json(
+                        {
+                            "passed": bool(report.passed),
+                            "repo": repo,
+                            "tier": tier,
+                            "pull_request_url": report.pull_request_url,
+                            "holdout": holdout_result,
+                            "milestones": milestones_res,
+                            "steps": [s.to_dict() for s in report.steps],
+                            "coder_manage_url": coder_manage_url,
+                        }
+                    )
+                except GitHubAPIError as exc:
+                    self._send_json({"error": str(exc)}, status=exc.status)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/org/repos/sync-control-mode":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    control_mode = str(body.get("control_mode", "")).strip().lower()
+                    if control_mode not in VALID_CONTROL_MODES:
+                        raise ValueError(f"control_mode must be one of {VALID_CONTROL_MODES}.")
+                    profile = wizard_state.store.load_profile(slug)
+                    admin_key, key_loc = wizard_state.store.resolve_admin_key_path(slug)
+                    if key_loc == "sealed_unreadable":
+                        raise ValueError(
+                            f"Owner Provisioner key is sealed under {wizard_state.store.sealed_admin_key_path(slug)}."
+                        )
+                    if not profile.admin_app_id or admin_key is None:
+                        raise ValueError(
+                            f"Company {slug!r} has no Owner Provisioner App yet. Complete Step 2 first."
+                        )
+                    if not profile.admin_installation_id:
+                        profile = wizard_state.sync_admin_installation(slug)
+                    if not profile.admin_installation_id:
+                        raise ValueError("Owner Provisioner App is not installed yet.")
+                    minted = mint_installation_token(
+                        profile.admin_app_id,
+                        admin_key,
+                        profile.admin_installation_id,
+                        api_base=wizard_state.api_base,
+                    )
+                    profile.control_mode = control_mode
+                    if isinstance(profile.blueprint, dict):
+                        bp_dict = dict(profile.blueprint)
+                        bp_dict["control_mode"] = control_mode
+                        profile.blueprint = bp_dict
+                    wizard_state.store.save_profile(profile)
+                    result = sync_control_mode_for_org(
+                        profile=profile,
+                        token=minted.token,
+                        control_mode=control_mode,
+                        api_base=wizard_state.api_base,
+                    )
+                    result["companies"] = wizard_state.serialize_companies()
+                    self._send_json(result)
+                except GitHubAPIError as exc:
+                    self._send_json({"error": str(exc)}, status=exc.status)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
             if parsed.path == "/api/provision":
                 try:
                     slug = validate_slug(str(body.get("company", "")))
@@ -1225,6 +1497,17 @@ def make_handler(wizard_state: WizardState):
                         repositories=token_repos,
                         api_base=wizard_state.api_base,
                     )
+                    enforce_admins_raw = body.get("enforce_admins")
+                    if isinstance(enforce_admins_raw, bool):
+                        eff_enforce_admins = enforce_admins_raw
+                    else:
+                        bp_cm = (
+                            (profile.blueprint or {}).get("control_mode")
+                            if isinstance(profile.blueprint, dict)
+                            else None
+                        )
+                        eff_cm = str(bp_cm or profile.control_mode or "enterprise_strict").strip().lower()
+                        eff_enforce_admins = eff_cm != "solo_owner"
                     report = provision_repository(
                         repo=repo,
                         token=minted.token,
@@ -1236,6 +1519,7 @@ def make_handler(wizard_state: WizardState):
                         holdout_repo=holdout,
                         required_checks=custom_checks,
                         required_approvals=profile.required_approvals,
+                        enforce_admins=eff_enforce_admins,
                         github_plan=profile.github_plan,
                         scaffold_mode="skip" if lock_only else "pr",
                         overwrite_files=overwrite,
