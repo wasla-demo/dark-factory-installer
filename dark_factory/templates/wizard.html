@@ -273,11 +273,31 @@
       </div>
 
       <div class="card">
-        <div class="tiny" style="font-weight:700;color:var(--text);margin-bottom:8px;">Pre-flight Checklist (new GitHub Organization)</div>
-        <div class="actions">
-          <a class="link-btn" href="https://github.com/organizations/plan" target="_blank" rel="noopener">1. Create GitHub Organization ↗</a>
-          <a class="link-btn" href="https://github.com/settings/security" target="_blank" rel="noopener">2. Enable 2FA on Owner Account ↗</a>
-          <span class="tiny">Already have an Org? Skip straight to filling the Blueprint below.</span>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+          <div class="tiny" style="font-weight:700;color:var(--text);">GitHub Organization Setup</div>
+          <div class="actions" style="gap:6px;">
+            <button type="button" id="orgModeExistingBtn" class="primary sm" onclick="setOrgSetupMode('existing')">Use Existing Organization</button>
+            <button type="button" id="orgModeCreateBtn" class="secondary sm" onclick="setOrgSetupMode('create')">Create New Organization</button>
+          </div>
+        </div>
+        <div id="orgModeExistingPane">
+          <div class="tiny" style="margin-bottom:8px;">Already registered on GitHub? Pick your organization below (or type its name in the Blueprint) — no need to visit the org plan page.</div>
+          <div id="existingOrgChips" class="reviewer-chips" style="margin-bottom:10px;">
+            <span class="tiny">Checking your GitHub organizations via gh CLI…</span>
+          </div>
+          <div class="actions">
+            <a class="link-btn" href="https://github.com/settings/organizations" target="_blank" rel="noopener">View My GitHub Orgs ↗</a>
+            <a class="link-btn" href="https://github.com/settings/security" target="_blank" rel="noopener">Check 2FA Settings ↗</a>
+            <button type="button" class="secondary sm" onclick="loadUserOrgs(true)">Refresh Orgs ↻</button>
+          </div>
+        </div>
+        <div id="orgModeCreatePane" style="display:none;">
+          <div class="tiny" style="margin-bottom:8px;">Need a brand-new GitHub Organization? Create it first, then come back and click <strong>Done? Refresh My Orgs</strong>.</div>
+          <div class="actions">
+            <a class="link-btn" href="https://github.com/organizations/plan" target="_blank" rel="noopener">1. Create New GitHub Organization ↗</a>
+            <a class="link-btn" href="https://github.com/settings/security" target="_blank" rel="noopener">2. Enable 2FA on Owner Account ↗</a>
+            <button type="button" class="secondary sm" onclick="setOrgSetupMode('existing');loadUserOrgs(true);">3. Done? Refresh My Orgs ↻</button>
+          </div>
         </div>
       </div>
 
@@ -866,7 +886,161 @@ function syncSlugFromOrg() {
   if (!slugEl.dataset.touched) {
     slugEl.value = org.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
   }
+  renderExistingOrgChips();
   updateBlueprintWarnings();
+}
+
+window._USER_ORGS = null;
+
+function setOrgSetupMode(mode) {
+  const isCreate = mode === 'create';
+  const existingPane = document.getElementById('orgModeExistingPane');
+  const createPane = document.getElementById('orgModeCreatePane');
+  const existingBtn = document.getElementById('orgModeExistingBtn');
+  const createBtn = document.getElementById('orgModeCreateBtn');
+  if (existingPane) existingPane.style.display = isCreate ? 'none' : '';
+  if (createPane) createPane.style.display = isCreate ? '' : 'none';
+  if (existingBtn) existingBtn.className = isCreate ? 'secondary sm' : 'primary sm';
+  if (createBtn) createBtn.className = isCreate ? 'primary sm' : 'secondary sm';
+}
+
+window._ORG_INFO_SEQ = 0;
+
+function _slugifyOrg(name) {
+  return String(name || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+async function pickExistingOrg(name, accountType) {
+  const normType = accountType === 'personal' ? 'personal' : 'organization';
+  const targetSlug = _slugifyOrg(name);
+  const existingProfile = (STATE.companies || []).find(
+    c => (c.owner || '').toLowerCase() === name.toLowerCase() || (c.slug || '').toLowerCase() === targetSlug
+  );
+  if (existingProfile) {
+    selectCompany(existingProfile.slug);
+    renderExistingOrgChips();
+    showBanner(`Loaded saved profile '${existingProfile.slug}' (${existingProfile.owner}).`, 'ok');
+    return;
+  }
+
+  // Start clean so no previous org's slug, CODEOWNERS, or settings leak into this org.
+  ACTIVE = null;
+  window._LAST_SELECTED_SLUG = null;
+  _clearTransientPanels();
+  document.getElementById('activeCompany').value = '';
+  const slugEl = document.getElementById('bSlug');
+  slugEl.dataset.touched = '';
+  slugEl.value = targetSlug;
+  document.getElementById('bOrg').value = name;
+  document.getElementById('bAccountType').value = normType;
+  document.getElementById('bPlan').value = 'free';
+  document.getElementById('bGateRepo').value = 'platform-gates';
+  document.getElementById('bGateVis').value = 'public';
+  document.getElementById('bBranch').value = 'main';
+  document.getElementById('bApprovals').value = '1';
+  document.getElementById('bOwners').value = '';
+  document.getElementById('bOwners').dataset.autoFilled = '';
+  document.getElementById('bDeployProvider').value = 'none';
+  document.getElementById('bDeployEndpoint').value = '';
+  document.getElementById('bDeployEnv').value = 'production';
+  document.getElementById('bDeployRegion').value = '';
+  document.getElementById('bDeployHealthUrl').value = '';
+  document.getElementById('bEnablePrGov').checked = true;
+  document.getElementById('bEnableLabels').checked = true;
+  document.getElementById('bCreateDotGithub').checked = true;
+  document.getElementById('bEnableProjectBoard').checked = true;
+  document.getElementById('bEnableMilestones').checked = true;
+  document.getElementById('bMaxPrLines').value = '800';
+  document.getElementById('bEnableShowcase').checked = true;
+  document.getElementById('bShowcaseName').value = 'df-role-model-demo';
+  document.getElementById('bShowcaseStack').value = 'python-fastapi';
+  toggleShowcaseFields();
+  onDeployProviderChange();
+  STARTER_REPOS = [];
+  renderStarterRows();
+  window._REVIEWER_DISCOVERY = null;
+  const rEl = document.getElementById('reviewerChips');
+  if (rEl) rEl.innerHTML = '<span class="tiny">Auto-filling org plan &amp; CODEOWNERS from GitHub…</span>';
+  renderContext();
+  renderExistingOrgChips();
+  updateBlueprintWarnings();
+
+  const seq = ++window._ORG_INFO_SEQ;
+  try {
+    const res = await fetch(`/api/github/org-info?org=${encodeURIComponent(name)}&account_type=${encodeURIComponent(normType)}`);
+    const data = await res.json();
+    if (seq !== window._ORG_INFO_SEQ) return;
+    if (!res.ok) {
+      showBanner(data.error || `Selected '${name}', but could not auto-fill org details.`, 'warn');
+      return;
+    }
+    if (data.slug && !slugEl.dataset.touched) slugEl.value = data.slug;
+    if (data.github_plan === 'team' || data.github_plan === 'free') {
+      document.getElementById('bPlan').value = data.github_plan;
+      if (data.github_plan === 'free') document.getElementById('bGateVis').value = 'public';
+    }
+    window._REVIEWER_DISCOVERY = data;
+    const ownersInput = document.getElementById('bOwners');
+    const suggested = Array.isArray(data.suggested) ? data.suggested : [];
+    if (suggested.length) {
+      const nextOwners = suggested.join(' ');
+      ownersInput.value = nextOwners;
+      ownersInput.dataset.autoFilled = nextOwners;
+    }
+    renderReviewerChips();
+    updateBlueprintWarnings();
+    const parts = [`slug: ${slugEl.value}`, `plan: ${document.getElementById('bPlan').value}`];
+    if (suggested.length) parts.push(`CODEOWNERS: ${suggested.join(' ')}`);
+    if (data.two_factor_enabled === true) parts.push('2FA: ON');
+    else if (data.two_factor_enabled === false) parts.push('2FA: OFF');
+    showBanner(`Auto-filled '${name}' (${parts.join(' · ')}) — review and click Save Blueprint.`, 'ok');
+  } catch (err) {
+    if (seq !== window._ORG_INFO_SEQ) return;
+    showBanner(`Selected '${name}' (offline auto-fill failed: ${err.message}).`, 'warn');
+  }
+}
+
+function renderExistingOrgChips() {
+  const el = document.getElementById('existingOrgChips');
+  if (!el) return;
+  const data = window._USER_ORGS;
+  if (!data) return;
+  const currentOrg = document.getElementById('bOrg').value.trim().toLowerCase();
+  const parts = [];
+  (data.organizations || []).forEach(org => {
+    const active = currentOrg === org.toLowerCase();
+    parts.push(`<button type="button" class="chip ${active ? 'active' : ''}" data-name="${esc(org)}" data-type="organization" onclick="pickExistingOrg(this.dataset.name, this.dataset.type)">${active ? '✓ ' : ''}${esc(org)} <span style="opacity:.7;">(org)</span></button>`);
+  });
+  (data.personal_accounts || []).forEach(acct => {
+    const active = currentOrg === acct.toLowerCase();
+    parts.push(`<button type="button" class="chip ${active ? 'active' : ''}" data-name="${esc(acct)}" data-type="personal" onclick="pickExistingOrg(this.dataset.name, this.dataset.type)">${active ? '✓ ' : ''}${esc(acct)} <span style="opacity:.7;">(personal)</span></button>`);
+  });
+  if (!parts.length) {
+    el.innerHTML = `<span class="tiny">${esc(data.detail || 'No organizations detected yet.')}</span>`;
+    return;
+  }
+  el.innerHTML = parts.join('') + (data.detail ? `<span class="tiny" style="width:100%;margin-top:2px;">${esc(data.detail)}</span>` : '');
+}
+
+async function loadUserOrgs(showFeedback = false) {
+  const el = document.getElementById('existingOrgChips');
+  if (showFeedback && el) el.innerHTML = '<span class="tiny">Refreshing GitHub organizations via gh CLI…</span>';
+  try {
+    const res = await fetch('/api/github/orgs');
+    const data = await res.json();
+    if (!res.ok) {
+      if (showFeedback) showBanner(data.error || 'Could not load GitHub organizations.', 'warn');
+      return;
+    }
+    window._USER_ORGS = data;
+    renderExistingOrgChips();
+    if (showFeedback) {
+      const count = (data.organizations || []).length;
+      showBanner(count ? `Found ${count} GitHub organization(s).` : (data.detail || 'No organizations found.'), count ? 'ok' : 'warn');
+    }
+  } catch (err) {
+    if (showFeedback) showBanner('Could not query GitHub organizations: ' + err.message, 'warn');
+  }
 }
 
 function addStarterRow(spec = null) {
@@ -1133,6 +1307,8 @@ function startNewOrg() {
   updateBlueprintWarnings();
   renderContext();
   goStep('blueprint');
+  setOrgSetupMode('existing');
+  loadUserOrgs(false);
   autoDetectReviewers(false);
 }
 
@@ -2179,6 +2355,7 @@ async function copyAppSlug(btn) {
     window.history.replaceState({}, document.title, window.location.pathname);
   }
   renderStarterRows();
+  loadUserOrgs(false);
   loadState(company, step).catch(e => showBanner(e.message, 'bad'));
 })();
 </script>
