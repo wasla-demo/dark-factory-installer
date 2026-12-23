@@ -292,7 +292,14 @@ def _render_pr_governance_caller(
     central_gate_ref: str,
     max_lines: int = 800,
     max_files: int = 25,
+    central_gate_private: bool = False,
 ) -> str:
+    secrets_block = (
+        "    secrets:\n"
+        "      GATES_READ_TOKEN: ${{ secrets.GATES_READ_TOKEN }}\n"
+        if central_gate_private
+        else ""
+    )
     return (
         "name: pr-governance\n\n"
         f"# AI PR & Commit Governance gate pinned to {central_gate_repo}.\n"
@@ -313,8 +320,7 @@ def _render_pr_governance_caller(
         f"      max_lines: {int(max_lines)}\n"
         f"      max_files: {int(max_files)}\n"
         "      block_suppressions: true\n"
-        "    secrets:\n"
-        "      GATES_READ_TOKEN: ${{ secrets.GATES_READ_TOKEN }}\n"
+        + secrets_block
     )
 
 
@@ -551,6 +557,7 @@ def render_starter_app_files(
     codeowners: list[str],
     central_gate_repo: str,
     central_gate_ref: str,
+    central_gate_private: bool = False,
     deploy_provider: str = "none",
     deploy_environment: str = "production",
     deploy_endpoint: str | None = None,
@@ -570,6 +577,7 @@ def render_starter_app_files(
         codeowners=codeowners,
         central_gate_repo=central_gate_repo,
         central_gate_ref=central_gate_ref,
+        central_gate_private=central_gate_private,
         holdout_repo=holdout_repo,
         include_lockdown_script=False,
     )
@@ -837,6 +845,7 @@ def render_starter_app_files(
             central_gate_ref=central_gate_ref,
             max_lines=max_pr_lines,
             max_files=max_pr_files,
+            central_gate_private=central_gate_private,
         )
 
     if project_url and project_url.strip():
@@ -1237,6 +1246,7 @@ def bootstrap_starter_repo(
         codeowners=blueprint.codeowners,
         central_gate_repo=central_full,
         central_gate_ref=central_gate_ref,
+        central_gate_private=(blueprint.central_gate_visibility == "private"),
         deploy_provider=effective_provider,
         deploy_environment=blueprint.deploy_environment,
         deploy_endpoint=blueprint.deploy_endpoint,

@@ -189,6 +189,7 @@ def build_scaffold_files(
     codeowners: list[str],
     central_gate_repo: str | None = None,
     central_gate_ref: str | None = None,
+    central_gate_private: bool = False,
     holdout_repo: str | None = None,
     include_lockdown_script: bool = True,
 ) -> dict[str, str]:
@@ -364,6 +365,12 @@ Your GitHub App intentionally does **not** have `workflows: write`, `administrat
             if tier == "3"
             else "      policy_path: .gates/security-policy.json\n"
         )
+        secrets_block = (
+            "    secrets:\n"
+            "      GATES_READ_TOKEN: ${{ secrets.GATES_READ_TOKEN }}\n"
+            if central_gate_private
+            else ""
+        )
         files[".github/workflows/dark-factory-security.yml"] = f"""name: dark-factory-security
 
 on:
@@ -383,9 +390,7 @@ jobs:
     with:
       gates_repo: {central_gate_repo}
       gates_ref: {gate_ref}
-{policy_line}    secrets:
-      GATES_READ_TOKEN: ${{{{ secrets.GATES_READ_TOKEN }}}}
-"""
+{policy_line}{secrets_block}"""
     else:
         # Standalone Tier-appropriate starter security workflow (all actions pinned by SHA).
         files[".github/workflows/dark-factory-security.yml"] = """name: Dark Factory Security Gate

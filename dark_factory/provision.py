@@ -139,6 +139,7 @@ def provision_repository(
     codeowners: list[str] | None = None,
     central_gate_repo: str | None = None,
     central_gate_ref: str | None = None,
+    central_gate_private: bool = False,
     branch: str | None = None,
     holdout_repo: str | None = None,
     required_checks: list[str] | None = None,
@@ -269,6 +270,7 @@ def provision_repository(
             codeowners=owners,
             central_gate_repo=central_gate_repo,
             central_gate_ref=resolved_ref,
+            central_gate_private=central_gate_private,
             holdout_repo=holdout_repo,
             include_lockdown_script=False,
         )
