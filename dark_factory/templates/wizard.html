@@ -804,6 +804,7 @@
         </table>
       </div>
 
+      <div id="orgReposMigratePanel" class="card" style="display:none;border-color:rgba(56,189,248,.55);"></div>
       <div id="orgReposActionOut" class="check-list"></div>
     </section>
 
@@ -1409,6 +1410,9 @@ function _clearTransientPanels() {
   if (orgRows) orgRows.innerHTML = '<tr><td colspan="4" class="tiny" style="padding:12px 4px;">Open this tab or click <strong>Refresh Coverage ↻</strong> to scan all organization repositories.</td></tr>';
   const orgOut = document.getElementById('orgReposActionOut');
   if (orgOut) orgOut.innerHTML = '';
+  const migPanel = document.getElementById('orgReposMigratePanel');
+  if (migPanel) { migPanel.style.display = 'none'; migPanel.innerHTML = ''; }
+  window._PREFLIGHT_DIAG = null;
   const vBar = document.getElementById('orgReposViolationBar');
   if (vBar) vBar.style.display = 'none';
   document.getElementById('uConfirmSlug').value = '';
@@ -2428,6 +2432,7 @@ function renderOrgReposCoverage() {
         + `<option value="3" ${defTier === '3' ? 'selected' : ''}>T3</option>`
         + `</select>`
         + (r.has_holdout_repo ? '' : `<label class="tiny" style="display:flex;align-items:center;gap:3px;margin:0;cursor:pointer;"><input type="checkbox" id="orHold_${idx}" style="width:auto;" ${defTier === '1' ? 'checked' : ''} />Holdout</label>`)
+        + `<button type="button" class="secondary sm" data-repo="${esc(r.repo)}" onclick="openRepoPreflightUI(this.dataset.repo)">Pre-Flight 🔍</button>`
         + `<button type="button" class="success sm" data-repo="${esc(r.repo)}" data-idx="${idx}" onclick="onboardOrgRepoUI(this)">Protect &amp; Onboard ⚡</button>`
         + (r.policy_drift ? `<button type="button" class="secondary sm" data-mode="${esc(cm)}" onclick="syncControlModeUI(this.dataset.mode)">Sync Mode</button>` : '')
         + `</div>`;
@@ -2464,6 +2469,17 @@ function renderOrgReposCoverage() {
 async function onboardOrgRepoUI(btn) {
   if (!ACTIVE) return;
   const repo = btn.dataset.repo || '';
+  const dfManaged = new Set(['dark-factory-security.yml', 'pr-governance.yml', 'project-sync.yml', 'holdout.yml', 'deploy.yml']);
+  const repoEntry = (ORG_REPOS_DATA && Array.isArray(ORG_REPOS_DATA.repos))
+    ? ORG_REPOS_DATA.repos.find(x => String(x.repo || '').toLowerCase() === repo.toLowerCase())
+    : null;
+  const hasLegacyWf = repoEntry && Array.isArray(repoEntry.workflows)
+    && repoEntry.workflows.some(w => !dfManaged.has(String(w || '').toLowerCase()));
+  if (hasLegacyWf) {
+    showBanner(`${repo} has existing legacy workflows — running Pre-Flight diagnosis so nothing conflicts.`, 'warn');
+    await openRepoPreflightUI(repo);
+    return;
+  }
   const idx = btn.dataset.idx;
   const tierEl = document.getElementById(`orTier_${idx}`);
   const holdEl = document.getElementById(`orHold_${idx}`);
@@ -2532,6 +2548,148 @@ async function auditOrgRepoRowUI(btn) {
     showBanner(`Audit ${repo}: ${data.score}/${data.total} checks passed.`, data.score === data.total ? 'ok' : 'warn');
   } catch (err) {
     showBanner(err.message, 'bad');
+  }
+}
+
+window._PREFLIGHT_DIAG = null;
+
+function closeRepoPreflightUI() {
+  const panel = document.getElementById('orgReposMigratePanel');
+  if (panel) { panel.style.display = 'none'; panel.innerHTML = ''; }
+  window._PREFLIGHT_DIAG = null;
+}
+
+async function openRepoPreflightUI(repo) {
+  if (!ACTIVE || !repo) return;
+  const panel = document.getElementById('orgReposMigratePanel');
+  if (!panel) return;
+  panel.style.display = 'block';
+  panel.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;"><strong>Pre-Flight Migration Check: <code>${esc(repo)}</code></strong><button type="button" class="secondary sm" onclick="closeRepoPreflightUI()">Close</button></div><div class="tiny" style="margin-top:8px;">Inspecting workflows, branch protection, runners, and required checks…</div>`;
+  panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  try {
+    const res = await fetch(`/api/org/repos/diagnose?company=${encodeURIComponent(ACTIVE.slug)}&repo=${encodeURIComponent(repo)}`);
+    const diag = await res.json();
+    if (!res.ok) throw new Error(diag.error || ('HTTP ' + res.status));
+    window._PREFLIGHT_DIAG = diag;
+    renderRepoPreflightPanel(diag);
+  } catch (err) {
+    panel.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;"><strong>Pre-Flight Failed: <code>${esc(repo)}</code></strong><button type="button" class="secondary sm" onclick="closeRepoPreflightUI()">Close</button></div><div class="warn-box" style="border-color:rgba(239,68,68,.5);color:#fca5a5;">${esc(err.message)}</div>`;
+    showBanner(err.message, 'bad');
+  }
+}
+
+function updatePreflightWorkflowPreview() {
+  const diag = window._PREFLIGHT_DIAG;
+  if (!diag) return;
+  const keepCustom = Boolean((document.getElementById('migKeepCustom') || {}).checked);
+  const archEl = document.getElementById('migArchiveList');
+  const keptEl = document.getElementById('migKeptList');
+  const conflicts = diag.conflict_workflows || [];
+  const customs = diag.custom_workflows || [];
+  const dfs = diag.df_workflows || [];
+  const toArchive = keepCustom ? conflicts : conflicts.concat(customs);
+  const toKeep = keepCustom ? customs.concat(dfs) : dfs;
+  if (archEl) {
+    archEl.innerHTML = toArchive.length
+      ? toArchive.map(w => `<li><code>${esc(w.path)}</code> → <code>${esc(w.legacy_path)}</code>${(w.reasons && w.reasons.length) ? ` <span class="tiny">(${esc(w.reasons[0])})</span>` : ''}</li>`).join('')
+      : '<li class="tiny">None — clean repository.</li>';
+  }
+  if (keptEl) {
+    keptEl.innerHTML = toKeep.length
+      ? toKeep.map(w => `<li><code>${esc(w.path)}</code> <span class="tiny">(${esc(w.category === 'df_managed' ? 'Dark Factory' : 'custom')})</span></li>`).join('')
+      : '<li class="tiny">None</li>';
+  }
+}
+
+function renderRepoPreflightPanel(diag) {
+  const panel = document.getElementById('orgReposMigratePanel');
+  if (!panel || !diag) return;
+  const sevStyle = { critical: 'deny', high: 'deny', warn: 'warn', info: 'info' };
+  const issuesHtml = (diag.issues || []).length
+    ? diag.issues.map(it =>
+        `<div class="check-item ${it.severity === 'critical' || it.severity === 'high' ? 'fail' : (it.severity === 'warn' ? 'warn' : 'pass')}">`
+        + `<span class="pill ${esc(sevStyle[it.severity] || 'info')}" style="flex-shrink:0;">${esc(String(it.severity || 'info').toUpperCase())}</span>`
+        + `<div><div><strong>${esc(it.title)}</strong></div><div class="tiny">${esc(it.detail)}</div></div></div>`
+      ).join('')
+    : '<div class="check-item pass"><strong>[✓]</strong><div>No conflicting workflows or deadlocks detected!</div></div>';
+
+  const defTier = diag.recommended_tier || '2';
+  const cmLabel = diag.target_control_mode === 'solo_owner' ? 'Solo Owner (enforce_admins: OFF)' : 'Enterprise Strict (enforce_admins: ON)';
+  const disabledAttr = diag.ready_to_migrate ? '' : 'disabled';
+
+  panel.innerHTML =
+    `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;">`
+    + `<div><strong style="font-size:15px;">Smart Repo Migrator — <code>${esc(diag.repo)}</code></strong>`
+    + `<div class="tiny">Stack: <code>${esc(diag.detected_stack || 'auto')}</code> · Runners: <code>${esc(diag.repo_runner_count || 0)}</code> · Target Control Mode: <strong>${esc(cmLabel)}</strong></div></div>`
+    + `<button type="button" class="secondary sm" onclick="closeRepoPreflightUI()">Close</button></div>`
+    + `<div class="check-list" style="margin-bottom:12px;">${issuesHtml}</div>`
+    + `<div class="scope-grid" style="margin-bottom:12px;">`
+    + `<div class="scope-box deny"><strong style="color:#fcd34d;font-size:12.5px;">Will Archive → <code>.github/workflows-legacy/</code></strong><ul id="migArchiveList"></ul></div>`
+    + `<div class="scope-box allow"><strong style="color:#4ade80;font-size:12.5px;">Will Keep Active in <code>.github/workflows/</code></strong><ul id="migKeptList"></ul></div>`
+    + `</div>`
+    + `<div class="grid-2" style="gap:10px;margin-bottom:12px;align-items:center;">`
+    + `<div><label for="migTier">Target Security Tier</label><select id="migTier">`
+    + `<option value="1" ${defTier === '1' ? 'selected' : ''}>Tier 1 — Production Critical (+ holdout)</option>`
+    + `<option value="2" ${defTier === '2' ? 'selected' : ''}>Tier 2 — Standard Service / API</option>`
+    + `<option value="3" ${defTier === '3' ? 'selected' : ''}>Tier 3 — Docs / Static / Lightweight</option>`
+    + `</select></div>`
+    + `<div style="display:flex;flex-direction:column;gap:6px;">`
+    + `<label class="tiny" style="display:flex;align-items:center;gap:8px;margin:0;color:var(--text);cursor:pointer;"><input type="checkbox" id="migKeepCustom" checked onchange="updatePreflightWorkflowPreview()" style="width:auto;" />Keep custom non-security workflows (e.g. E2E / Lighthouse)</label>`
+    + `<label class="tiny" style="display:flex;align-items:center;gap:8px;margin:0;color:var(--text);cursor:pointer;"><input type="checkbox" id="migQualityCi" checked style="width:auto;" />Add SHA-pinned polyglot <code>ci.yml</code> quality gate</label>`
+    + `<label class="tiny" style="display:flex;align-items:center;gap:8px;margin:0;color:var(--text);cursor:pointer;"><input type="checkbox" id="migHoldout" ${defTier === '1' ? 'checked' : ''} style="width:auto;" />Create private <code>${esc(diag.repo.split('/')[1] || 'app')}-holdout</code> repo</label>`
+    + `<label class="tiny" style="display:flex;align-items:center;gap:8px;margin:0;color:var(--text);cursor:pointer;"><input type="checkbox" id="migOverwrite" style="width:auto;" />Overwrite existing <code>AGENTS.md</code> / <code>CLAUDE.md</code></label>`
+    + `</div></div>`
+    + `<div class="actions">`
+    + `<button type="button" class="success" id="btnExecMigrate" ${disabledAttr} onclick="executeRepoMigrateUI()">Migrate &amp; Onboard (Open PR) ⚡</button>`
+    + `<span class="tiny">Opens 1 atomic PR (never force-pushes <code>main</code>). Your legacy workflows remain preserved in git.</span>`
+    + `</div>`;
+  updatePreflightWorkflowPreview();
+}
+
+async function executeRepoMigrateUI() {
+  const diag = window._PREFLIGHT_DIAG;
+  if (!ACTIVE || !diag) return;
+  const btn = document.getElementById('btnExecMigrate');
+  if (btn) { btn.disabled = true; btn.textContent = 'Migrating & Opening PR…'; }
+  clearBanner();
+  try {
+    const tier = document.getElementById('migTier').value || '2';
+    const data = await apiPost('/api/org/repos/migrate', {
+      company: ACTIVE.slug,
+      repo: diag.repo,
+      tier,
+      keep_custom_workflows: document.getElementById('migKeepCustom').checked,
+      include_quality_ci: document.getElementById('migQualityCi').checked,
+      create_holdout: document.getElementById('migHoldout').checked,
+      overwrite_files: document.getElementById('migOverwrite').checked,
+      sync_labels: true,
+    });
+    renderStepsList('orgReposActionOut', data.steps || []);
+    const out = document.getElementById('orgReposActionOut');
+    const extras = [];
+    if (data.pull_request_url && String(data.pull_request_url).startsWith('https://')) {
+      extras.push(`<a class="link-btn" href="${esc(data.pull_request_url)}" target="_blank" rel="noopener">Open Migration PR ↗</a>`);
+    }
+    if (data.coder_manage_url && String(data.coder_manage_url).startsWith('https://')) {
+      extras.push(`<a class="link-btn" href="${esc(data.coder_manage_url)}" target="_blank" rel="noopener">Grant AI Coder Access ↗</a>`);
+    }
+    if (data.requires_gates_read_token) {
+      extras.push(`<button type="button" class="primary sm" onclick="goStep('secrets')">Push GATES_READ_TOKEN (Step 5) →</button>`);
+    }
+    if (out) {
+      out.insertAdjacentHTML(
+        'afterbegin',
+        `<div class="check-item pass"><strong>[✓]</strong><div><div><strong>${esc(data.repo)} migrated (Tier ${esc(data.tier)})</strong> — archived ${(data.archived_workflows || []).length} legacy workflow(s)</div>`
+        + (extras.length ? `<div class="actions" style="margin-top:8px;">${extras.join('')}</div>` : '')
+        + `</div></div>`
+      );
+    }
+    closeRepoPreflightUI();
+    showBanner(data.passed ? `Migration PR opened and branch protection aligned for ${data.repo}!` : `Migration finished with warnings — inspect receipt below.`, data.passed ? 'ok' : 'warn');
+    await loadOrgReposCoverage(false);
+  } catch (err) {
+    showBanner(err.message, 'bad');
+    if (btn) { btn.disabled = false; btn.textContent = 'Migrate & Onboard (Open PR) ⚡'; }
   }
 }
 

@@ -17,6 +17,7 @@ from .github_app import (
     list_installations,
     mint_installation_token,
 )
+from .migrate import migrate_repository
 from .onboard import TIERS, audit_repository, build_scaffold_files, write_scaffold_to_directory
 from .org_bootstrap import bootstrap_organization, verify_coder_scope
 from .proof import run_security_proof
@@ -657,6 +658,53 @@ def _cmd_verify_fleet(args: argparse.Namespace, store: ConfigStore) -> int:
     return 0 if passed else 1
 
 
+def _cmd_migrate(args: argparse.Namespace, store: ConfigStore) -> int:
+    """Diagnose and safely migrate an existing/legacy repo into Dark Factory via 1 atomic PR."""
+    explicit_key = Path(args.admin_key_file).expanduser() if args.admin_key_file else None
+    profile, admin_key_path = _resolve_company_admin(
+        store, args.company, explicit_key_path=explicit_key
+    )
+    mint_repos = None if args.create_holdout else [args.repo]
+    minted = mint_installation_token(
+        profile.admin_app_id,  # type: ignore[arg-type]
+        admin_key_path,
+        profile.admin_installation_id,  # type: ignore[arg-type]
+        repositories=mint_repos,
+    )
+    result = migrate_repository(
+        repo=args.repo,
+        profile=profile,
+        token=minted.token,
+        tier=args.tier,
+        create_holdout=bool(args.create_holdout),
+        keep_custom_workflows=not bool(args.archive_all_legacy),
+        include_quality_ci=not bool(args.no_quality_ci),
+        sync_labels=not bool(args.no_labels),
+        overwrite_files=bool(args.overwrite),
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        mode = "DRY-RUN" if result.get("dry_run") else "MIGRATION"
+        print(f"Dark Factory Smart Repo Migrator ({mode}) — {result['repo']} (Tier {result['tier']})")
+        for iss in (result.get("diagnosis") or {}).get("issues") or []:
+            print(f"  [{iss['severity'].upper()}] {iss['title']}: {iss['detail']}")
+        arch = result.get("archived_workflows") or []
+        print(f"\nArchived legacy workflows ({len(arch)}):")
+        for a in arch:
+            print(f"  - {a['from']} -> {a['to']}")
+        kept = result.get("kept_workflows") or []
+        if kept:
+            print(f"Kept workflows ({len(kept)}): {', '.join(kept)}")
+        if result.get("pull_request_url"):
+            print(f"\nMigration PR: {result['pull_request_url']}")
+        if result.get("requires_gates_read_token"):
+            print("Note: platform-gates is private — push GATES_READ_TOKEN in Step 5 after merging.")
+        print("\nRESULT:", "PASS" if result.get("passed") else "FAIL")
+    return 0 if result.get("passed") else 1
+
+
 def _cmd_uninstall(args: argparse.Namespace, store: ConfigStore) -> int:
     """Safely uninstall Dark Factory from selected repos or an entire organization/company."""
     cleaned = validate_slug(args.company)
@@ -868,6 +916,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--company", required=True)
     p_vf.add_argument("--json", action="store_true")
     p_vf.set_defaults(func=_cmd_verify_fleet)
+
+    p_mig = sub.add_parser(
+        "migrate",
+        help="Pre-flight diagnose and safely migrate an existing/legacy repo into Dark Factory via 1 PR.",
+    )
+    p_mig.add_argument("--company", required=True)
+    p_mig.add_argument("--repo", required=True, help="Target repo (owner/repo).")
+    p_mig.add_argument("--tier", choices=sorted(TIERS), help="Optional tier override (defaults to detected tier).")
+    p_mig.add_argument("--create-holdout", action="store_true", help="Create private <repo>-holdout repo.")
+    p_mig.add_argument("--archive-all-legacy", action="store_true", help="Archive custom non-security workflows too.")
+    p_mig.add_argument("--no-quality-ci", action="store_true", help="Do not add polyglot ci.yml quality gate.")
+    p_mig.add_argument("--no-labels", action="store_true", help="Skip enterprise label taxonomy sync.")
+    p_mig.add_argument("--overwrite", action="store_true", help="Overwrite existing AGENTS.md/CLAUDE.md.")
+    p_mig.add_argument("--dry-run", action="store_true", help="Preview diagnosis & migration plan without writing.")
+    p_mig.add_argument("--admin-key-file", help="Optional explicit admin PEM path.")
+    p_mig.add_argument("--json", action="store_true")
+    p_mig.set_defaults(func=_cmd_migrate)
 
     p_un = sub.add_parser(
         "uninstall",
