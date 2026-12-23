@@ -346,18 +346,32 @@ def mint_installation_token(
 
 
 def list_installation_repositories(
-    installation_token: str, *, api_base: str = GITHUB_API_BASE
+    installation_token: str, *, api_base: str = GITHUB_API_BASE, max_pages: int = 5
 ) -> list[dict[str, Any]]:
-    """List repositories accessible to a minted installation token."""
-    _, payload = github_request(
-        "GET",
-        "/installation/repositories?per_page=100",
-        token=installation_token,
-        api_base=api_base,
-    )
-    if isinstance(payload, dict) and isinstance(payload.get("repositories"), list):
-        return payload["repositories"]
-    return []
+    """List repositories accessible to a minted installation token (paginated up to max_pages*100)."""
+    all_repos: list[dict[str, Any]] = []
+    for page in range(1, max(1, int(max_pages)) + 1):
+        path = (
+            "/installation/repositories?per_page=100"
+            if page == 1
+            else f"/installation/repositories?per_page=100&page={page}"
+        )
+        _, payload = github_request(
+            "GET",
+            path,
+            token=installation_token,
+            api_base=api_base,
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("repositories"), list):
+            break
+        page_repos = payload["repositories"]
+        all_repos.extend(page_repos)
+        total_count = payload.get("total_count")
+        if len(page_repos) < 100:
+            break
+        if isinstance(total_count, int) and len(all_repos) >= total_count:
+            break
+    return all_repos
 
 
 def delete_app_installation(

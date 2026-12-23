@@ -459,9 +459,17 @@ def generate_lockdown_script(
     branch: str = "main",
     central_gate_repo: str | None = None,
     holdout_repo: str | None = None,
+    enforce_admins: bool = True,
 ) -> str:
     """Generate an idempotent owner lockdown script with read-back verification."""
     tier_cfg = TIERS[tier]
+    enforce_py = "True" if enforce_admins else "False"
+    enforce_assert = (
+        'assert actual.get("enforce_admins", {}).get("enabled") is True, "enforce_admins not enabled"'
+        if enforce_admins
+        else 'assert actual.get("enforce_admins", {}).get("enabled") is False, "enforce_admins still enabled"'
+    )
+    enforce_summary = "enforce_admins=true" if enforce_admins else "enforce_admins=false (solo_owner)"
     checks_json = json.dumps(
         required_checks_for_tier(tier, central_gate_repo=central_gate_repo)
     )
@@ -498,7 +506,7 @@ BODY=$(python3 - "$CONTEXTS_JSON" <<'PY'
 import json, sys
 print(json.dumps({{
     "required_status_checks": {{"strict": True, "contexts": json.loads(sys.argv[1])}},
-    "enforce_admins": True,
+    "enforce_admins": {enforce_py},
     "required_pull_request_reviews": {{
         "required_approving_review_count": 1,
         "dismiss_stale_reviews": True,
@@ -522,12 +530,12 @@ expected = sorted(json.loads(sys.argv[1]))
 actual = json.loads(sys.argv[2])
 got = sorted(actual.get("required_status_checks", {{}}).get("contexts", []))
 pr_reviews = actual.get("required_pull_request_reviews", {{}})
-assert actual.get("enforce_admins", {{}}).get("enabled") is True, "enforce_admins not enabled"
+{enforce_assert}
 assert pr_reviews.get("require_code_owner_reviews") is True, "CODEOWNERS review not required"
 assert int(pr_reviews.get("required_approving_review_count") or 0) >= 1, "required_approving_review_count must be >= 1 (CODEOWNERS is inert at 0)"
 assert actual.get("required_status_checks", {{}}).get("strict") is True, "strict status checks not enabled"
 assert got == expected, f"required checks mismatch: expected {{expected}}, got {{got}}"
-print(f"  ✓ Verified {{len(got)}}/{{len(expected)}} required checks + enforce_admins + CODEOWNERS + approvals>=1")
+print(f"  ✓ Verified {{len(got)}}/{{len(expected)}} required checks + {enforce_summary} + CODEOWNERS + approvals>=1")
 PY
 {holdout_block}
 echo "✓ Dark Factory lockdown verified on $REPO."

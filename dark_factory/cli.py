@@ -455,6 +455,11 @@ def _cmd_provision(args: argparse.Namespace, store: ConfigStore) -> int:
             profile.admin_installation_id,
             repositories=token_repos,
         )
+        enforce_admins = (
+            False
+            if getattr(args, "solo_owner", False)
+            else (profile.control_mode != "solo_owner")
+        )
         report = provision_repository(
             repo=args.repo,
             token=minted.token,
@@ -466,6 +471,7 @@ def _cmd_provision(args: argparse.Namespace, store: ConfigStore) -> int:
             holdout_repo=args.holdout,
             required_checks=args.check or None,
             required_approvals=args.required_approvals,
+            enforce_admins=enforce_admins,
             scaffold_mode="skip" if args.lock_only else "pr",
             overwrite_files=args.overwrite,
         )
@@ -518,6 +524,7 @@ def _cmd_bootstrap_org(args: argparse.Namespace, store: ConfigStore) -> int:
     report = bootstrap_organization(blueprint=bp, token=minted.token)
     profile.blueprint = bp.to_dict()
     profile.github_plan = bp.github_plan
+    profile.control_mode = bp.control_mode
     profile.required_approvals = bp.required_approvals
     profile.central_gate_repo = report["central_gate_repo"]
     profile.central_gate_ref = report["central_gate_ref"]
@@ -795,6 +802,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=1,
         help="Required approving PR reviews (default: 1; GitHub ignores CODEOWNERS at 0).",
+    )
+    p_prov.add_argument(
+        "--solo-owner",
+        action="store_true",
+        help="Allow org owner/admin bypass (enforce_admins=false) while keeping AI & non-owners blocked.",
     )
     p_prov.add_argument(
         "--lock-only",
