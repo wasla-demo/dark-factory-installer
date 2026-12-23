@@ -592,6 +592,7 @@ def migrate_repository(
         codeowners=list(bp.codeowners or profile.default_codeowners or [f"@{repo_owner}"]),
         central_gate_repo=central_gate_repo,
         central_gate_ref=resolved_ref,
+        central_gate_private=(bp.central_gate_visibility == "private"),
         holdout_repo=holdout_full,
         include_lockdown_script=False,
     )
@@ -608,6 +609,7 @@ def migrate_repository(
             central_gate_ref=resolved_ref,
             max_lines=int(bp.max_pr_lines),
             max_files=int(bp.max_pr_files),
+            central_gate_private=(bp.central_gate_visibility == "private"),
         )
     proj_url = (profile.bootstrap_state or {}).get("project_url")
     if proj_url and str(proj_url).strip():

@@ -1259,6 +1259,41 @@ class TestLiveProgressAndPrivateGates(unittest.TestCase):
         self.assertTrue(any("GATES_READ_TOKEN" in w for w in warns))
         self.assertTrue(bp.needs_secrets_step())
 
+        from dark_factory.onboard import build_scaffold_files
+        from dark_factory.org_bootstrap import _render_pr_governance_caller
+
+        pub_files = build_scaffold_files(
+            repo="acme-corp/app",
+            tier="1",
+            codeowners=["@alice"],
+            central_gate_repo="acme-corp/platform-gates",
+            central_gate_ref="a" * 40,
+            central_gate_private=False,
+        )
+        self.assertNotIn("GATES_READ_TOKEN", pub_files[".github/workflows/dark-factory-security.yml"])
+        priv_files = build_scaffold_files(
+            repo="acme-corp/app",
+            tier="1",
+            codeowners=["@alice"],
+            central_gate_repo="acme-corp/platform-gates",
+            central_gate_ref="a" * 40,
+            central_gate_private=True,
+        )
+        self.assertIn("GATES_READ_TOKEN", priv_files[".github/workflows/dark-factory-security.yml"])
+
+        pub_gov = _render_pr_governance_caller(
+            central_gate_repo="acme-corp/platform-gates",
+            central_gate_ref="a" * 40,
+            central_gate_private=False,
+        )
+        self.assertNotIn("GATES_READ_TOKEN", pub_gov)
+        priv_gov = _render_pr_governance_caller(
+            central_gate_repo="acme-corp/platform-gates",
+            central_gate_ref="a" * 40,
+            central_gate_private=True,
+        )
+        self.assertIn("GATES_READ_TOKEN", priv_gov)
+
     def test_bootstrap_progress_callback_and_async_wizard_endpoints(self) -> None:
         import threading
         import time

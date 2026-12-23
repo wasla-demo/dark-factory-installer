@@ -1462,6 +1462,7 @@ def make_handler(wizard_state: WizardState):
                                     central_gate_ref=resolved_ref,
                                     max_lines=int(bp.max_pr_lines),
                                     max_files=int(bp.max_pr_files),
+                                    central_gate_private=(bp.central_gate_visibility == "private"),
                                 )
                             )
                         proj_url = (profile.bootstrap_state or {}).get("project_url")
@@ -1485,6 +1486,7 @@ def make_handler(wizard_state: WizardState):
                         codeowners=list(bp.codeowners or profile.default_codeowners or [f"@{repo_owner}"]),
                         central_gate_repo=central_gate_repo,
                         central_gate_ref=resolved_ref,
+                        central_gate_private=(bp.central_gate_visibility == "private"),
                         holdout_repo=holdout_repo_full,
                         required_checks=checks,
                         required_approvals=bp.required_approvals,
@@ -1639,6 +1641,10 @@ def make_handler(wizard_state: WizardState):
                         )
                         eff_cm = str(bp_cm or profile.control_mode or "enterprise_strict").strip().lower()
                         eff_enforce_admins = eff_cm != "solo_owner"
+                    bp_gate_private = bool(
+                        isinstance(profile.blueprint, dict)
+                        and profile.blueprint.get("central_gate_visibility") == "private"
+                    )
                     report = provision_repository(
                         repo=repo,
                         token=minted.token,
@@ -1646,6 +1652,7 @@ def make_handler(wizard_state: WizardState):
                         codeowners=codeowners or None,
                         central_gate_repo=central,
                         central_gate_ref=central_ref,
+                        central_gate_private=bp_gate_private,
                         branch=branch,
                         holdout_repo=holdout,
                         required_checks=custom_checks,
