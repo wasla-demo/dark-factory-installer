@@ -23,11 +23,13 @@ USER_AGENT = "dark-factory-installer/0.1.0"
 
 # Least-privilege permissions for coding agents:
 # - contents:write + pull_requests:write so the agent can branch, push code, and open PRs
+# - issues:read so the agent can read authorized `ai/ready` specs (zero write/close/label power)
 # - checks:read + metadata:read so the agent can see CI status
 # - NO workflows, NO administration, NO secrets, NO environments, NO actions:write
 DEFAULT_AGENT_PERMISSIONS: dict[str, str] = {
     "contents": "write",
     "pull_requests": "write",
+    "issues": "read",
     "checks": "read",
     "metadata": "read",
 }
@@ -50,6 +52,7 @@ DEFAULT_PROVISIONER_PERMISSIONS: dict[str, str] = {
     "contents": "write",
     "workflows": "write",
     "pull_requests": "write",
+    "issues": "write",
     "vulnerability_alerts": "write",
     "metadata": "read",
 }

@@ -140,6 +140,7 @@ class _MockOrgGitHub:
                     raise GitHubAPIError(403, "Upgrade to GitHub Pro or make this repository public", url=path)
                 self.protections[full] = {
                     "enforce_admins": {"enabled": bool(data.get("enforce_admins"))},
+                    "required_linear_history": bool(data.get("required_linear_history")),
                     "required_pull_request_reviews": data.get("required_pull_request_reviews"),
                     "required_status_checks": data.get("required_status_checks"),
                 }
@@ -282,7 +283,8 @@ class TestOrgBootstrapAndScope(unittest.TestCase):
             ],
         )
         with mock.patch("dark_factory.org_bootstrap.github_request", side_effect=mock_gh.request), \
-             mock.patch("dark_factory.provision.github_request", side_effect=mock_gh.request):
+             mock.patch("dark_factory.provision.github_request", side_effect=mock_gh.request), \
+             mock.patch("dark_factory.labels.github_request", side_effect=lambda m, p, **kw: (200, [] if m == "GET" else {})):
             first = bootstrap_organization(blueprint=bp, token="tok")
             self.assertTrue(first["passed"], first)
             self.assertEqual(len(first["central_gate_ref"]), 40)
@@ -617,6 +619,142 @@ class TestReviewerAutoDiscovery(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+class TestEnterpriseGovernanceAndLabels(unittest.TestCase):
+    def test_sync_repository_labels_creates_updates_prunes_and_warns_403(self) -> None:
+        from dark_factory.github_app import GitHubAPIError
+        from dark_factory.labels import ENTERPRISE_LABELS, sync_repository_labels
+
+        calls: list[tuple[str, str]] = []
+
+        def fake_req(method: str, path: str, *, token=None, data=None, api_base="", timeout=20):
+            calls.append((method, path))
+            if method == "GET" and path.startswith("/repos/acme/api/labels"):
+                return 200, [
+                    {"name": "bug", "color": "d73a4a", "description": "default"},
+                    {"name": "ai/ready", "color": "000000", "description": "old"},
+                ]
+            return 200, {}
+
+        with mock.patch("dark_factory.labels.github_request", side_effect=fake_req):
+            res = sync_repository_labels(repo="acme/api", token="tok", prune_defaults=True)
+        self.assertEqual(res["status"], "pass")
+        self.assertEqual(res["total"], len(ENTERPRISE_LABELS))
+        self.assertEqual(res["updated"], 1)
+        self.assertEqual(res["pruned"], 1)
+        self.assertEqual(res["created"], len(ENTERPRISE_LABELS) - 1)
+        self.assertTrue(any(m == "DELETE" and p.endswith("/bug") for m, p in calls))
+
+        def forbidden(*args, **kwargs):
+            raise GitHubAPIError(403, "Resource not accessible by integration")
+
+        with mock.patch("dark_factory.labels.github_request", side_effect=forbidden):
+            warn = sync_repository_labels(repo="acme/api", token="tok")
+        self.assertEqual(warn["status"], "warn")
+
+    def test_org_dot_github_templates_valid_yaml_and_no_legacy_leaks(self) -> None:
+        import subprocess
+        from dark_factory.org_bootstrap import render_org_dot_github_files
+
+        files = render_org_dot_github_files(org="acme-org", codeowners=["@alice", "@bob"])
+        for required in (
+            "CODEOWNERS",
+            "SECURITY.md",
+            "CONTRIBUTING.md",
+            "profile/README.md",
+            ".github/release.yml",
+            ".github/PULL_REQUEST_TEMPLATE.md",
+            ".github/ISSUE_TEMPLATE/config.yml",
+            ".github/ISSUE_TEMPLATE/ai-task.yml",
+            ".github/ISSUE_TEMPLATE/bug-report.yml",
+            ".github/ISSUE_TEMPLATE/feature-request.yml",
+            ".github/ISSUE_TEMPLATE/security-incident.yml",
+        ):
+            self.assertIn(required, files, f"Missing {required}")
+            self.assertNotIn("wasla-demo", files[required])
+            if required.endswith(".yml"):
+                res = subprocess.run(
+                    ["ruby", "-ryaml", "-e", "YAML.load(STDIN.read)"],
+                    input=files[required],
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(res.returncode, 0, f"Invalid YAML in {required}: {res.stderr}")
+
+    def test_starter_files_include_pr_governance_dependabot_and_ai_contract(self) -> None:
+        sha = "d" * 40
+        spec = StarterRepoSpec(name="svc", tier="2", visibility="public", template="rust-axum")
+        files = render_starter_app_files(
+            org="acme",
+            spec=spec,
+            codeowners=["@alice", "@bob"],
+            central_gate_repo="acme/platform-gates",
+            central_gate_ref=sha,
+            enable_pr_governance=True,
+            max_pr_lines=600,
+            max_pr_files=20,
+        )
+        for path in (
+            "AGENTS.md",
+            "CLAUDE.md",
+            ".github/copilot-instructions.md",
+            ".github/release.yml",
+            ".github/dependabot.yml",
+            ".github/workflows/pr-governance.yml",
+        ):
+            self.assertIn(path, files, f"Missing {path}")
+        self.assertIn("ai/ready", files["AGENTS.md"])
+        self.assertIn(f"pr-governance-gate.yml@{sha}", files[".github/workflows/pr-governance.yml"])
+        self.assertIn("max_lines: 600", files[".github/workflows/pr-governance.yml"])
+        self.assertIn('"cargo"', files[".github/dependabot.yml"])
+        self.assertIn('"docker"', files[".github/dependabot.yml"])
+        self.assertIn('"github-actions"', files[".github/dependabot.yml"])
+
+    def test_app_permissions_and_uninstall_org_health_role(self) -> None:
+        from dark_factory.github_app import (
+            DEFAULT_AGENT_PERMISSIONS,
+            DEFAULT_PROVISIONER_PERMISSIONS,
+            FORBIDDEN_PERMISSIONS,
+            PROVISIONER_FORBIDDEN_PERMISSIONS,
+        )
+        from dark_factory.uninstall import DARK_FACTORY_MANAGED_FILES, _classify_repo_role
+
+        self.assertEqual(DEFAULT_AGENT_PERMISSIONS.get("issues"), "read")
+        self.assertEqual(DEFAULT_PROVISIONER_PERMISSIONS.get("issues"), "write")
+        for f in FORBIDDEN_PERMISSIONS:
+            self.assertNotIn(f, DEFAULT_AGENT_PERMISSIONS)
+        for f in PROVISIONER_FORBIDDEN_PERMISSIONS:
+            self.assertNotIn(f, DEFAULT_PROVISIONER_PERMISSIONS)
+
+        self.assertIn(".github/workflows/pr-governance.yml", DARK_FACTORY_MANAGED_FILES)
+        self.assertIn("CLAUDE.md", DARK_FACTORY_MANAGED_FILES)
+        prof = CompanyProfile(slug="acme", owner="acme", account_type="organization")
+        self.assertEqual(_classify_repo_role("acme/.github", prof, None), "org-health")
+
+    def test_bootstrap_organization_creates_dot_github_and_squash_linear_history(self) -> None:
+        gh = _MockOrgGitHub()
+        bp = OrgBlueprint(
+            org_name="acme",
+            account_type="organization",
+            github_plan="team",
+            codeowners=["@alice", "@bob"],
+            required_approvals=1,
+            starter_repos=[
+                StarterRepoSpec(name="api", tier="2", visibility="public", template="python-fastapi")
+            ],
+        )
+        with mock.patch("dark_factory.org_bootstrap.github_request", side_effect=gh.request), \
+             mock.patch("dark_factory.provision.github_request", side_effect=gh.request), \
+             mock.patch("dark_factory.labels.github_request", side_effect=lambda m, p, **kw: (200, [] if m == "GET" else {})):
+            res = bootstrap_organization(blueprint=bp, token="tok")
+
+        self.assertTrue(res["passed"])
+        self.assertIn("acme/.github", gh.repos)
+        self.assertIsNotNone(res["org_dot_github"])
+        prot = gh.protections["acme/api"]
+        self.assertTrue(prot["required_linear_history"])
+        self.assertTrue(prot["required_pull_request_reviews"]["require_last_push_approval"])
 
 
 if __name__ == "__main__":
