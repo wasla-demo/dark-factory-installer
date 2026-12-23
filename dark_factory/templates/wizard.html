@@ -327,8 +327,8 @@
         <div style="margin-top:18px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
             <div>
-              <strong style="font-size:13.5px;">Starter Repositories to Auto-Create</strong>
-              <div class="tiny">Leave empty to bootstrap only <code>platform-gates</code>, or add apps below (we'll create, seed, and lock them all in 1 click).</div>
+              <strong style="font-size:13.5px;">Starter Repositories to Auto-Create (Polyglot)</strong>
+              <div class="tiny">Supports <strong>Rust, NestJS, Next.js, Node.js, Python</strong>, or any language. Leave empty to bootstrap only <code>platform-gates</code>.</div>
             </div>
             <button class="secondary sm" onclick="addStarterRow()">+ Add Starter Repo</button>
           </div>
@@ -786,7 +786,7 @@ function renderStarterRows() {
     <tr>
       <td><input value="${esc(r.name)}" placeholder="my-service" oninput="STARTER_REPOS[${i}].name=this.value.trim();updateBlueprintWarnings();" /></td>
       <td>
-        <select onchange="STARTER_REPOS[${i}].tier=this.value;if(this.value==='1'){STARTER_REPOS[${i}].create_holdout=true;STARTER_REPOS[${i}].template='python-fastapi-tier1';renderStarterRows();}updateBlueprintWarnings();">
+        <select onchange="STARTER_REPOS[${i}].tier=this.value;if(this.value==='1'){STARTER_REPOS[${i}].create_holdout=true;renderStarterRows();}updateBlueprintWarnings();">
           <option value="1" ${r.tier==='1'?'selected':''}>Tier 1</option>
           <option value="2" ${r.tier==='2'?'selected':''}>Tier 2</option>
           <option value="3" ${r.tier==='3'?'selected':''}>Tier 3</option>
@@ -800,9 +800,13 @@ function renderStarterRows() {
       </td>
       <td>
         <select onchange="STARTER_REPOS[${i}].template=this.value;">
-          <option value="empty-hardened" ${r.template==='empty-hardened'?'selected':''}>Empty Hardened</option>
-          <option value="static-site-tier3" ${r.template==='static-site-tier3'?'selected':''}>Static Site (HTML)</option>
-          <option value="python-fastapi-tier1" ${r.template==='python-fastapi-tier1'?'selected':''}>Python FastAPI</option>
+          <option value="empty-hardened" ${r.template==='empty-hardened'?'selected':''}>Empty / Any Language</option>
+          <option value="rust-axum" ${r.template==='rust-axum'?'selected':''}>Rust Service (Cargo)</option>
+          <option value="nestjs-api" ${r.template==='nestjs-api'?'selected':''}>NestJS / Node API</option>
+          <option value="nextjs-app" ${r.template==='nextjs-app'?'selected':''}>Next.js App (Standalone)</option>
+          <option value="node-ts" ${r.template==='node-ts'?'selected':''}>Node.js / TypeScript</option>
+          <option value="python-fastapi" ${r.template==='python-fastapi'||r.template==='python-fastapi-tier1'?'selected':''}>Python (FastAPI)</option>
+          <option value="static-site" ${r.template==='static-site'||r.template==='static-site-tier3'?'selected':''}>Static Site (HTML)</option>
         </select>
       </td>
       <td style="text-align:center;">

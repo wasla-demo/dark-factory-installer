@@ -376,5 +376,53 @@ class TestSecretsHelper(unittest.TestCase):
             self.assertIn("COOLIFY_URL", msg)
 
 
+class TestPolyglotSupport(unittest.TestCase):
+    def test_all_polyglot_starter_templates_render_securely(self) -> None:
+        sha = "b" * 40
+        expectations = {
+            "rust-axum": ("Cargo.toml", "src/main.rs", "Dockerfile", ".github/workflows/ci.yml"),
+            "nestjs-api": ("package.json", "src/main.mjs", "test/health.test.mjs", "Dockerfile", ".github/workflows/ci.yml"),
+            "nextjs-app": ("package.json", "next.config.mjs", "app/api/health/route.ts", "Dockerfile", ".github/workflows/ci.yml"),
+            "node-ts": ("package.json", "src/main.mjs", "test/health.test.mjs", "Dockerfile", ".github/workflows/ci.yml"),
+            "python-fastapi": ("app/main.py", "requirements.txt", "Dockerfile", ".github/workflows/ci.yml"),
+            "static-site": ("index.html", "README.md"),
+            "empty-hardened": ("CODEOWNERS", "AGENTS.md", ".github/workflows/dark-factory-security.yml"),
+        }
+        for tpl, required_paths in expectations.items():
+            spec = StarterRepoSpec(name="svc", tier="2", visibility="public", template=tpl)
+            files = render_starter_app_files(
+                org="acme-org",
+                spec=spec,
+                codeowners=["@alice", "@bob"],
+                central_gate_repo="acme-org/platform-gates",
+                central_gate_ref=sha,
+            )
+            for req in required_paths:
+                self.assertIn(req, files, f"{tpl} missing {req}")
+            if "Dockerfile" in files:
+                self.assertIn("USER ", files["Dockerfile"], f"{tpl} Dockerfile must run non-root")
+            for rel, content in files.items():
+                self.assertNotIn("wasla-demo", content, f"{tpl}/{rel} leaked wasla-demo")
+                self.assertNotIn("secrets: inherit", content, f"{tpl}/{rel} used secrets: inherit")
+                if rel.startswith(".github/workflows/"):
+                    self.assertIn(sha, content, f"{tpl}/{rel} missing pinned SHA")
+
+    def test_detect_repo_stack_across_languages(self) -> None:
+        from dark_factory.onboard import detect_repo_stack
+
+        cases = [
+            (["Cargo.toml", "src"], "rust"),
+            (["package.json", "next.config.mjs"], "nextjs"),
+            (["package.json", "nest-cli.json"], "nestjs"),
+            (["package.json", "index.js"], "node"),
+            (["pyproject.toml", "app"], "python"),
+            (["README.md"], "auto"),
+        ]
+        for file_names, expected in cases:
+            payload = [{"name": n} for n in file_names]
+            with mock.patch("dark_factory.onboard.github_request", return_value=(200, payload)):
+                self.assertEqual(detect_repo_stack("acme/repo", "tok"), expected)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -126,14 +126,16 @@ def render_holdout_starter_files(
         "CODEOWNERS": f"* {owners_line}\n",
         "README.md": (
             f"# {app_name}-holdout\n\n"
-            f"Private black-box acceptance test suite for `{org}/{app_name}`.\n\n"
+            f"Private **language-agnostic** black-box acceptance test suite for `{org}/{app_name}`.\n\n"
+            f"Works identically against **Rust, NestJS, Next.js, Node.js, Python, Go**, or any containerized HTTP service.\n\n"
             f"- **GitHub Actions:** intentionally disabled.\n"
             f"- **AI Coder App:** NEVER install on this repository.\n"
             f"- **CI access:** read-only Fine-Grained PAT stored as `HOLDOUT_TOKEN` in `{org}/{app_name}`.\n"
+            f"- **Runners supported:** `run-holdout.sh` (executable), `package.json` (`npm test`), or `tests/` (`pytest`).\n"
         ),
         "requirements.txt": "pytest>=8.0.0\n",
         "tests/test_smoke_holdout.py": (
-            '"""Black-box smoke acceptance test executed against the built container."""\n\n'
+            '"""Language-agnostic black-box HTTP smoke test executed against the built container."""\n\n'
             "import json\n"
             "import os\n"
             "import urllib.request\n\n\n"
@@ -147,6 +149,24 @@ def render_holdout_starter_files(
     }
 
 
+def _render_quality_caller(*, central_gate_repo: str, central_gate_ref: str, stack: str) -> str:
+    return (
+        "name: quality\n\n"
+        f"# Reusable polyglot quality gate pinned to {central_gate_repo}.\n"
+        "on:\n"
+        "  pull_request:\n"
+        "  push:\n"
+        "    branches: [main]\n\n"
+        "permissions:\n"
+        "  contents: read\n\n"
+        "jobs:\n"
+        "  quality:\n"
+        f"    uses: {central_gate_repo}/.github/workflows/quality-gate.yml@{central_gate_ref}\n"
+        "    with:\n"
+        f"      stack: {stack}\n"
+    )
+
+
 def render_starter_app_files(
     *,
     org: str,
@@ -155,7 +175,7 @@ def render_starter_app_files(
     central_gate_repo: str,
     central_gate_ref: str,
 ) -> dict[str, str]:
-    """Render Dark Factory control-plane scaffold plus optional starter template files."""
+    """Render Dark Factory control-plane scaffold plus polyglot starter template files."""
     full_repo = f"{org}/{spec.name}"
     holdout_repo = f"{org}/{spec.name}-holdout" if spec.create_holdout else None
     files = build_scaffold_files(
@@ -167,18 +187,21 @@ def render_starter_app_files(
         holdout_repo=holdout_repo,
         include_lockdown_script=False,
     )
-    files.setdefault(
-        ".gitignore",
-        ".venv/\n__pycache__/\n*.pyc\n.pytest_cache/\n.env\n*.pem\n",
-    )
+    tpl = spec.template
+    if tpl == "static-site-tier3":
+        tpl = "static-site"
+    elif tpl == "python-fastapi-tier1":
+        tpl = "python-fastapi"
 
-    if spec.template == "static-site-tier3":
+    files.setdefault(".gitignore", ".env\n*.pem\n.DS_Store\n")
+
+    if tpl == "static-site":
         files.setdefault(
             "index.html",
             (
                 "<!DOCTYPE html>\n"
                 '<html lang="en">\n'
-                f"<head><meta charset=\"UTF-8\"><title>{spec.name}</title></head>\n"
+                f'<head><meta charset="UTF-8"><title>{spec.name}</title></head>\n'
                 f"<body><h1>{spec.name}</h1><p>Protected by Dark Factory ({central_gate_repo}).</p></body>\n"
                 "</html>\n"
             ),
@@ -187,7 +210,170 @@ def render_starter_app_files(
             "README.md",
             f"# {spec.name}\n\nStatic site protected by Dark Factory Tier {spec.tier} (`{central_gate_repo}`).\n",
         )
-    elif spec.template == "python-fastapi-tier1":
+    elif tpl == "rust-axum":
+        files[".gitignore"] = "target/\n.env\n*.pem\n"
+        files["Cargo.toml"] = (
+            "[package]\n"
+            f'name = "{spec.name.lower().replace(".", "-")}"\n'
+            'version = "0.1.0"\n'
+            'edition = "2021"\n'
+        )
+        files["src/main.rs"] = (
+            "use std::io::{Read, Write};\n"
+            "use std::net::TcpListener;\n\n"
+            'pub fn health_json() -> &\'static str {\n    "{\\"status\\":\\"ok\\"}"\n}\n\n'
+            "fn main() {\n"
+            '    let port = std::env::var("PORT").unwrap_or_else(|_| "8000".to_string());\n'
+            '    let listener = TcpListener::bind(format!("0.0.0.0:{port}")).expect("bind failed");\n'
+            "    for mut stream in listener.incoming().flatten() {\n"
+            "        let mut buf = [0u8; 512];\n"
+            "        let _ = stream.read(&mut buf);\n"
+            "        let body = health_json();\n"
+            "        let resp = format!(\n"
+            '            "HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: {}\\r\\n\\r\\n{}",\n'
+            "            body.len(),\n"
+            "            body\n"
+            "        );\n"
+            "        let _ = stream.write_all(resp.as_bytes());\n"
+            "    }\n"
+            "}\n\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    use super::*;\n"
+            "    #[test]\n"
+            "    fn health_is_ok() {\n"
+            '        assert!(health_json().contains("ok"));\n'
+            "    }\n"
+            "}\n"
+        )
+        files["Dockerfile"] = (
+            "FROM rust:1.83-slim AS builder\n"
+            "WORKDIR /app\n"
+            "COPY Cargo.toml ./\n"
+            "COPY src ./src\n"
+            "RUN cargo build --release\n\n"
+            "FROM debian:bookworm-slim\n"
+            "RUN groupadd --gid 10001 app && useradd --uid 10001 --gid app --no-create-home --shell /usr/sbin/nologin app\n"
+            f"COPY --from=builder /app/target/release/{spec.name.lower().replace('.', '-')} /usr/local/bin/service\n"
+            "USER app\n"
+            "EXPOSE 8000\n"
+            'CMD ["/usr/local/bin/service"]\n'
+        )
+        files[".github/workflows/ci.yml"] = _render_quality_caller(
+            central_gate_repo=central_gate_repo,
+            central_gate_ref=central_gate_ref,
+            stack="rust",
+        )
+        files["README.md"] = (
+            f"# {spec.name}\n\nRust service protected by Dark Factory Tier {spec.tier} (`{central_gate_repo}`).\n"
+        )
+    elif tpl in ("nestjs-api", "node-ts"):
+        label = "NestJS / TypeScript API" if tpl == "nestjs-api" else "Node.js / TypeScript Service"
+        files[".gitignore"] = "node_modules/\ndist/\n.env\n*.pem\n"
+        files["package.json"] = (
+            "{\n"
+            f'  "name": "{spec.name.lower()}",\n'
+            '  "version": "0.1.0",\n'
+            '  "private": true,\n'
+            '  "type": "module",\n'
+            '  "scripts": {\n'
+            '    "test": "node --test test/health.test.mjs",\n'
+            '    "build": "node --check src/main.mjs"\n'
+            "  }\n"
+            "}\n"
+        )
+        files["src/main.mjs"] = (
+            'import http from "node:http";\n\n'
+            'export const healthPayload = () => ({ status: "ok" });\n\n'
+            "if (import.meta.url === `file://${process.argv[1]}`) {\n"
+            "  const port = Number(process.env.PORT || 8000);\n"
+            "  http.createServer((req, res) => {\n"
+            '    res.writeHead(200, { "Content-Type": "application/json" });\n'
+            "    res.end(JSON.stringify(healthPayload()));\n"
+            "  }).listen(port, '0.0.0.0');\n"
+            "}\n"
+        )
+        files["test/health.test.mjs"] = (
+            'import assert from "node:assert/strict";\n'
+            'import test from "node:test";\n'
+            'import { healthPayload } from "../src/main.mjs";\n\n'
+            'test("health returns ok", () => {\n'
+            '  assert.deepEqual(healthPayload(), { status: "ok" });\n'
+            "});\n"
+        )
+        files["Dockerfile"] = (
+            "FROM node:22-slim\n"
+            "WORKDIR /srv\n"
+            "COPY package.json ./\n"
+            "COPY src ./src\n"
+            "USER node\n"
+            "EXPOSE 8000\n"
+            'CMD ["node", "src/main.mjs"]\n'
+        )
+        files[".github/workflows/ci.yml"] = _render_quality_caller(
+            central_gate_repo=central_gate_repo,
+            central_gate_ref=central_gate_ref,
+            stack="node",
+        )
+        files["README.md"] = (
+            f"# {spec.name}\n\n{label} protected by Dark Factory Tier {spec.tier} (`{central_gate_repo}`).\n"
+        )
+    elif tpl == "nextjs-app":
+        files[".gitignore"] = "node_modules/\n.next/\n.env\n*.pem\n"
+        files["package.json"] = (
+            "{\n"
+            f'  "name": "{spec.name.lower()}",\n'
+            '  "version": "0.1.0",\n'
+            '  "private": true,\n'
+            '  "scripts": {\n'
+            '    "dev": "next dev",\n'
+            '    "build": "next build",\n'
+            '    "start": "next start",\n'
+            '    "test": "node --test test/health.test.mjs"\n'
+            "  },\n"
+            '  "dependencies": {\n'
+            '    "next": "^15.0.0",\n'
+            '    "react": "^19.0.0",\n'
+            '    "react-dom": "^19.0.0"\n'
+            "  }\n"
+            "}\n"
+        )
+        files["next.config.mjs"] = (
+            "/** @type {import('next').NextConfig} */\n"
+            'const nextConfig = { output: "standalone" };\n'
+            "export default nextConfig;\n"
+        )
+        files["app/api/health/route.ts"] = (
+            "export async function GET() {\n"
+            '  return Response.json({ status: "ok" });\n'
+            "}\n"
+        )
+        files["test/health.test.mjs"] = (
+            'import assert from "node:assert/strict";\n'
+            'import test from "node:test";\n'
+            'test("placeholder nextjs health check", () => { assert.equal(true, true); });\n'
+        )
+        files["Dockerfile"] = (
+            "FROM node:22-slim AS base\n"
+            "WORKDIR /app\n"
+            "COPY package.json ./\n"
+            "RUN npm install --no-audit --no-fund\n"
+            "COPY . .\n"
+            "RUN npm run build\n"
+            "USER node\n"
+            "EXPOSE 3000\n"
+            'CMD ["npm", "run", "start"]\n'
+        )
+        files[".github/workflows/ci.yml"] = _render_quality_caller(
+            central_gate_repo=central_gate_repo,
+            central_gate_ref=central_gate_ref,
+            stack="node",
+        )
+        files["README.md"] = (
+            f"# {spec.name}\n\nNext.js application protected by Dark Factory Tier {spec.tier} (`{central_gate_repo}`).\n"
+        )
+    elif tpl == "python-fastapi":
+        files[".gitignore"] = ".venv/\n__pycache__/\n*.pyc\n.pytest_cache/\n.env\n*.pem\n"
         files["app/__init__.py"] = ""
         files["app/main.py"] = (
             '"""Minimal FastAPI starter service protected by Dark Factory."""\n\n'
@@ -216,6 +402,11 @@ def render_starter_app_files(
             "from app.main import health\n\n\n"
             "def test_health_returns_ok() -> None:\n"
             '    assert health() == {"status": "ok"}\n'
+        )
+        files[".github/workflows/ci.yml"] = _render_quality_caller(
+            central_gate_repo=central_gate_repo,
+            central_gate_ref=central_gate_ref,
+            stack="python",
         )
         files["README.md"] = (
             f"# {spec.name}\n\n"
