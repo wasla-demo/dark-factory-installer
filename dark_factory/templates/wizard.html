@@ -177,6 +177,17 @@
   }
   a.link-btn:hover { background: rgba(56,189,248,.16); }
   details summary { cursor: pointer; font-weight: 600; font-size: 13.5px; color: var(--text); }
+  .nav-sep { height: 1px; background: var(--line); margin: 8px 4px; }
+  .step-btn.danger-nav { color: #fca5a5; }
+  .step-btn.danger-nav:hover { background: rgba(239,68,68,.10); color: #fecaca; }
+  .step-btn.danger-nav.active { background: rgba(239,68,68,.16); border-color: rgba(239,68,68,.45); color: #fecaca; }
+  .mode-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .mode-card {
+    padding: 13px 14px; border-radius: 10px; border: 1px solid var(--line);
+    background: #0d1629; cursor: pointer; text-align: left; color: var(--text);
+  }
+  .mode-card.active { border-color: rgba(239,68,68,.65); background: rgba(239,68,68,.10); }
+  @media (max-width: 860px) { .mode-grid { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
@@ -208,6 +219,10 @@
       </button>
       <button class="step-btn" data-step="verify" onclick="goStep('verify')">
         <span class="step-num">6</span> Verify &amp; Ready
+      </button>
+      <div class="nav-sep"></div>
+      <button class="step-btn danger-nav" data-step="uninstall" onclick="goStep('uninstall')">
+        <span class="step-num" style="background:rgba(239,68,68,.18);color:#fca5a5;">!</span> Uninstall / Reset
       </button>
     </nav>
 
@@ -546,6 +561,88 @@
       </div>
     </section>
 
+    <!-- UNINSTALL / RESET PANEL -->
+    <section class="pane" id="pane-uninstall">
+      <div>
+        <h2 style="color:#fecaca;">Uninstall / Reset Dark Factory</h2>
+        <p class="sub">
+          Safely revert everything back to normal (remove branch protection, revert repo/Actions settings, remove Dark Factory files while keeping your code),
+          or permanently delete test repositories and fully uninstall both GitHub Apps + local profile.
+        </p>
+      </div>
+
+      <div class="card">
+        <div class="tiny" style="font-weight:700;color:var(--text);margin-bottom:8px;">1. Choose Uninstall Mode</div>
+        <div class="mode-grid">
+          <button type="button" class="mode-card" id="uModeSelected" onclick="setUninstallMode('selected')">
+            <strong>Selected Repos Only</strong>
+            <div class="tiny" style="margin-top:4px;">Revert or delete only the repos you check below. Keeps your Org, GitHub Apps, and other repos untouched.</div>
+          </button>
+          <button type="button" class="mode-card active" id="uModeFull" onclick="setUninstallMode('full')">
+            <strong>Full Organization Uninstall</strong>
+            <div class="tiny" style="margin-top:4px;">Revert/delete all repos, automatically uninstall BOTH GitHub Apps via API, remove local profile &amp; keys, and give App deletion links.</div>
+          </button>
+        </div>
+
+        <div style="margin-top:16px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+          <strong style="font-size:13px;">2. Select Repositories &amp; Action</strong>
+          <button class="secondary sm" onclick="loadUninstallPreview()">Refresh Live Repo List</button>
+        </div>
+        <table class="repo-table">
+          <thead>
+            <tr>
+              <th style="width:8%;">Use</th>
+              <th style="width:36%;">Repository</th>
+              <th style="width:18%;">Role</th>
+              <th style="width:12%;">Visibility</th>
+              <th style="width:26%;">Action</th>
+            </tr>
+          </thead>
+          <tbody id="uninstallRepoRows">
+            <tr><td colspan="5" class="tiny" style="padding:10px 4px;">Select a company or click <strong>Refresh Live Repo List</strong>.</td></tr>
+          </tbody>
+        </table>
+
+        <div style="margin-top:14px;display:flex;flex-direction:column;gap:8px;">
+          <strong style="font-size:13px;">3. Options</strong>
+          <label class="tiny" style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;">
+            <input type="checkbox" id="uRemoveFiles" checked style="width:auto;" />
+            Remove Dark Factory files (<code>CODEOWNERS</code>, <code>AGENTS.md</code>, <code>dark-factory-security.yml</code>, <code>.gates/</code>) — keeps your app code
+          </label>
+          <label class="tiny" style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;">
+            <input type="checkbox" id="uRevertSettings" checked style="width:auto;" />
+            Revert GitHub repo settings &amp; Actions policies (branch protection, Dependabot, SHA-pinning, fork-PR policy)
+          </label>
+          <label class="tiny" id="uDeleteLocalWrap" style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;">
+            <input type="checkbox" id="uDeleteLocal" checked style="width:auto;" />
+            Delete local profile &amp; private keys (<code>~/.config/dark-factory/companies/&lt;slug&gt;/</code>) — Full mode only
+          </label>
+        </div>
+
+        <div class="actions" style="margin-top:16px;">
+          <button class="secondary" onclick="loadUninstallPreview(true)">Preview Uninstall Plan (Dry Run)</button>
+        </div>
+      </div>
+
+      <div id="uninstallPreviewBox" class="card" style="display:none;"></div>
+
+      <div class="card" style="border-color:rgba(239,68,68,.45);">
+        <div class="tiny" style="font-weight:700;color:#fca5a5;margin-bottom:8px;">4. Safety Confirmation</div>
+        <div class="grid-2" style="align-items:end;">
+          <div>
+            <label for="uConfirmSlug">Type exact profile slug <code id="uConfirmHint">slug</code> to unlock Execute</label>
+            <input id="uConfirmSlug" placeholder="type exact slug here" oninput="updateUninstallButton()" autocomplete="off" />
+          </div>
+          <div class="actions">
+            <button class="danger" id="btnExecUninstall" disabled onclick="executeUninstallUI()">Execute Uninstall</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="uninstallOutput" class="check-list"></div>
+      <div id="uninstallLinks" class="check-list"></div>
+    </section>
+
     <form id="manifestForm" method="POST" style="display:none;">
       <input type="hidden" name="manifest" id="manifestInput" />
     </form>
@@ -576,6 +673,7 @@ const STEP_ALIASES = {
   coder: 'coder',
   secrets: 'secrets',
   verify: 'verify',
+  uninstall: 'uninstall',
 };
 
 function esc(v) {
@@ -605,6 +703,11 @@ function goStep(raw) {
   if (pane) pane.classList.add('active');
   if (btn) btn.classList.add('active');
   if (step === 'secrets') checkGhAuthUI();
+  if (step === 'uninstall') {
+    document.getElementById('uConfirmHint').textContent = ACTIVE ? ACTIVE.slug : 'slug';
+    updateUninstallButton();
+    if (ACTIVE) loadUninstallPreview(false);
+  }
 }
 
 function goRecommendedStep() {
@@ -1239,6 +1342,146 @@ async function previewScaffold() {
     ).join('');
   } catch (err) {
     showBanner(err.message, 'bad');
+  }
+}
+
+let UNINSTALL_MODE = 'full';
+let UNINSTALL_REPOS = [];
+
+function setUninstallMode(mode) {
+  UNINSTALL_MODE = mode === 'selected' ? 'selected' : 'full';
+  document.getElementById('uModeSelected').classList.toggle('active', UNINSTALL_MODE === 'selected');
+  document.getElementById('uModeFull').classList.toggle('active', UNINSTALL_MODE === 'full');
+  document.getElementById('uDeleteLocalWrap').style.display = UNINSTALL_MODE === 'full' ? 'flex' : 'none';
+  if (ACTIVE) loadUninstallPreview(false);
+}
+
+function updateUninstallButton() {
+  const typed = document.getElementById('uConfirmSlug').value.trim();
+  const btn = document.getElementById('btnExecUninstall');
+  btn.disabled = !(ACTIVE && typed && typed === ACTIVE.slug);
+}
+
+function renderUninstallRepoRows() {
+  const tbody = document.getElementById('uninstallRepoRows');
+  if (!UNINSTALL_REPOS.length) {
+    tbody.innerHTML = '<tr><td colspan="5" class="tiny" style="padding:10px 4px;">No repositories found for this profile.</td></tr>';
+    return;
+  }
+  const roleColor = { 'platform-gates': 'warn', holdout: 'deny', app: 'allow', other: 'allow' };
+  tbody.innerHTML = UNINSTALL_REPOS.map((r, i) => `
+    <tr>
+      <td style="text-align:center;">
+        <input type="checkbox" style="width:auto;" ${r.selected ? 'checked' : ''} onchange="UNINSTALL_REPOS[${i}].selected=this.checked;" />
+      </td>
+      <td><code>${esc(r.repo)}</code></td>
+      <td><span class="pill ${esc(roleColor[r.role] || 'allow')}">${esc(r.role)}</span></td>
+      <td class="tiny">${r.private ? 'Private' : 'Public'}</td>
+      <td>
+        <select onchange="UNINSTALL_REPOS[${i}].action=this.value;">
+          <option value="revert" ${r.action === 'revert' ? 'selected' : ''}>Revert &amp; Clean (keep code)</option>
+          <option value="delete" ${r.action === 'delete' ? 'selected' : ''}>Permanently Delete Repo</option>
+        </select>
+      </td>
+    </tr>
+  `).join('');
+}
+
+function getUninstallSelectionPayload() {
+  const selected = UNINSTALL_REPOS.filter(r => r.selected).map(r => r.repo);
+  const delList = UNINSTALL_REPOS.filter(r => r.selected && r.action === 'delete').map(r => r.repo);
+  return {
+    company: ACTIVE.slug,
+    mode: UNINSTALL_MODE,
+    selected_repos: selected,
+    delete_repos: delList,
+    remove_files: document.getElementById('uRemoveFiles').checked,
+    revert_settings: document.getElementById('uRevertSettings').checked,
+    delete_local_profile: document.getElementById('uDeleteLocal').checked,
+  };
+}
+
+async function loadUninstallPreview(showCard = true) {
+  if (!ACTIVE) { showBanner('Select a company first.', 'warn'); return; }
+  document.getElementById('uConfirmHint').textContent = ACTIVE.slug;
+  try {
+    const existingSel = UNINSTALL_REPOS.filter(r => r.selected).map(r => r.repo);
+    const existingDel = UNINSTALL_REPOS.filter(r => r.selected && r.action === 'delete').map(r => r.repo);
+    const data = await apiPost('/api/uninstall/preview', {
+      company: ACTIVE.slug,
+      mode: UNINSTALL_MODE,
+      selected_repos: existingSel.length ? existingSel : null,
+      delete_repos: existingDel,
+      remove_files: document.getElementById('uRemoveFiles').checked,
+      revert_settings: document.getElementById('uRevertSettings').checked,
+      delete_local_profile: document.getElementById('uDeleteLocal').checked,
+    });
+    UNINSTALL_REPOS = data.repos || [];
+    renderUninstallRepoRows();
+    if (showCard) {
+      const box = document.getElementById('uninstallPreviewBox');
+      box.style.display = 'block';
+      const chosen = UNINSTALL_REPOS.filter(r => r.selected);
+      const revList = chosen.filter(r => r.action !== 'delete').map(r => r.repo);
+      const delList = chosen.filter(r => r.action === 'delete').map(r => r.repo);
+      let html = `<strong>Dry-Run Uninstall Plan (${esc(data.mode.toUpperCase())})</strong>`;
+      if (data.warning) html += `<div class="warn-box">⚠ ${esc(data.warning)}</div>`;
+      html += `<ul class="tiny" style="margin:8px 0 0;padding-left:18px;color:var(--text);">`;
+      html += `<li><strong>Revert &amp; clean:</strong> ${revList.length ? revList.map(r => `<code>${esc(r)}</code>`).join(', ') : 'none'}</li>`;
+      html += `<li><strong>Permanently DELETE:</strong> ${delList.length ? `<span style="color:#fca5a5;">${delList.map(r => `<code>${esc(r)}</code>`).join(', ')}</span>` : 'none'}</li>`;
+      if (data.mode === 'full') {
+        html += `<li><strong>Uninstall Apps:</strong> ${(data.apps_to_uninstall || []).map(a => `<code>${esc(a.app_slug || a.app_id)}</code>`).join(', ') || 'none'}</li>`;
+        html += `<li><strong>Local cleanup:</strong> ${data.delete_local_profile ? `<code>${esc(data.local_home_dir)}</code>` : 'keep local profile'}</li>`;
+      } else {
+        html += `<li><strong>Org &amp; GitHub Apps:</strong> kept intact</li>`;
+      }
+      html += `</ul>`;
+      box.innerHTML = html;
+      showBanner('Dry-run plan ready — review carefully, then type the slug to confirm.', 'warn');
+    }
+  } catch (err) {
+    showBanner(err.message, 'bad');
+  }
+}
+
+async function executeUninstallUI() {
+  clearBanner();
+  if (!ACTIVE) return;
+  const confirm_slug = document.getElementById('uConfirmSlug').value.trim();
+  const payload = { ...getUninstallSelectionPayload(), confirm_slug };
+  const btn = document.getElementById('btnExecUninstall');
+  btn.disabled = true;
+  btn.textContent = 'Uninstalling…';
+  try {
+    const data = await apiPost('/api/uninstall/execute', payload);
+    renderStepsList('uninstallOutput', data.steps || []);
+    const linksEl = document.getElementById('uninstallLinks');
+    const links = data.manual_followup_links || [];
+    linksEl.innerHTML = links.length
+      ? `<div class="card"><strong>Manual Follow-Up Links (GitHub UI only):</strong><div class="actions" style="margin-top:10px;">${links.map(l => `<a class="link-btn" href="${esc(l.url)}" target="_blank" rel="noopener">${esc(l.label)} ↗</a>`).join('')}</div></div>`
+      : '';
+    STATE.companies = data.companies || [];
+    document.getElementById('uConfirmSlug').value = '';
+    if (UNINSTALL_MODE === 'full' && payload.delete_local_profile) {
+      ACTIVE = null;
+      const sel = document.getElementById('activeCompany');
+      sel.innerHTML = '<option value="">— New Organization —</option>'
+        + STATE.companies.map(c => `<option value="${esc(c.slug)}">${esc(c.slug)} (${esc(c.owner)})</option>`).join('');
+      UNINSTALL_REPOS = [];
+      renderUninstallRepoRows();
+    } else {
+      populateCompanies(payload.company);
+      await loadUninstallPreview(false);
+    }
+    showBanner(
+      data.passed ? 'Uninstall complete! See receipt & optional follow-up links below.' : 'Uninstall finished with some failures — inspect receipt below.',
+      data.passed ? 'ok' : 'bad'
+    );
+  } catch (err) {
+    showBanner(err.message, 'bad');
+  } finally {
+    btn.textContent = 'Execute Uninstall';
+    updateUninstallButton();
   }
 }
 

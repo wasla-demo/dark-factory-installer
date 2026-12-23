@@ -42,6 +42,7 @@ from .org_bootstrap import bootstrap_organization, verify_coder_scope
 from .proof import run_security_proof
 from .provision import provision_repository, resolve_central_gate_sha
 from .secrets_helper import check_gh_auth, push_repo_secret, push_repo_variable
+from .uninstall import build_uninstall_preview, execute_uninstall
 
 TEMPLATE_PATH = Path(__file__).parent / "templates" / "wizard.html"
 
@@ -627,6 +628,53 @@ def make_handler(wizard_state: WizardState):
                         },
                         status=200 if ok else 400,
                     )
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/uninstall/preview":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    mode = str(body.get("mode", "full")).strip().lower()
+                    selected = body.get("selected_repos")
+                    delete_list = body.get("delete_repos")
+                    preview = build_uninstall_preview(
+                        store=wizard_state.store,
+                        slug=slug,
+                        mode=mode,
+                        selected_repos=list(selected) if isinstance(selected, list) else None,
+                        delete_repos=list(delete_list) if isinstance(delete_list, list) else None,
+                        remove_files=bool(body.get("remove_files", True)),
+                        revert_settings=bool(body.get("revert_settings", True)),
+                        delete_local_profile=bool(body.get("delete_local_profile", True)),
+                        api_base=wizard_state.api_base,
+                    )
+                    self._send_json(preview)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/uninstall/execute":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    confirm_slug = str(body.get("confirm_slug", ""))
+                    mode = str(body.get("mode", "full")).strip().lower()
+                    selected = body.get("selected_repos")
+                    delete_list = body.get("delete_repos")
+                    report = execute_uninstall(
+                        store=wizard_state.store,
+                        slug=slug,
+                        confirm_slug=confirm_slug,
+                        mode=mode,
+                        selected_repos=list(selected) if isinstance(selected, list) else None,
+                        delete_repos=list(delete_list) if isinstance(delete_list, list) else None,
+                        remove_files=bool(body.get("remove_files", True)),
+                        revert_settings=bool(body.get("revert_settings", True)),
+                        delete_local_profile=bool(body.get("delete_local_profile", True)),
+                        api_base=wizard_state.api_base,
+                    )
+                    report["companies"] = wizard_state.serialize_companies()
+                    self._send_json(report)
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, status=400)
                 return

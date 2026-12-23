@@ -345,3 +345,26 @@ def list_installation_repositories(
     if isinstance(payload, dict) and isinstance(payload.get("repositories"), list):
         return payload["repositories"]
     return []
+
+
+def delete_app_installation(
+    app_id: int | str,
+    private_key_path: Path,
+    installation_id: int | str,
+    *,
+    api_base: str = GITHUB_API_BASE,
+) -> tuple[bool, str]:
+    """Uninstall a GitHub App installation using an App JWT (idempotent on 404)."""
+    jwt_token = create_app_jwt(app_id, private_key_path)
+    try:
+        github_request(
+            "DELETE",
+            f"/app/installations/{int(installation_id)}",
+            token=jwt_token,
+            api_base=api_base,
+        )
+        return True, f"Uninstalled GitHub App installation {int(installation_id)}."
+    except GitHubAPIError as exc:
+        if exc.status == 404:
+            return True, f"GitHub App installation {int(installation_id)} was already uninstalled (HTTP 404)."
+        return False, f"HTTP {exc.status}: {exc.message}"

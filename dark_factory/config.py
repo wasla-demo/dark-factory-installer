@@ -11,6 +11,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -486,3 +487,30 @@ class ConfigStore:
                 except (OSError, json.JSONDecodeError, TypeError):
                     continue
         return profiles
+
+    def delete_company(self, slug: str) -> dict[str, Any]:
+        """Safely delete ~/.config/dark-factory/companies/<slug>/ and flag sealed keys if present."""
+        cleaned = validate_slug(slug)
+        cdir = self.company_dir(cleaned)
+        removed_home_dir = False
+        if cdir.exists():
+            resolved_parent = cdir.resolve().parent
+            expected_parent = self.companies_dir.resolve()
+            if resolved_parent != expected_parent:
+                raise ValueError(f"Refusing to delete unexpected path: {cdir}")
+            shutil.rmtree(cdir)
+            removed_home_dir = True
+
+        sealed_dir = self.sealed_admin_key_path(cleaned).parent
+        sealed_cleanup_command: str | None = None
+        try:
+            if sealed_dir.exists():
+                sealed_cleanup_command = f"sudo rm -rf {sealed_dir}"
+        except PermissionError:
+            sealed_cleanup_command = f"sudo rm -rf {sealed_dir}"
+
+        return {
+            "removed_home_dir": removed_home_dir,
+            "home_dir": str(cdir),
+            "sealed_cleanup_command": sealed_cleanup_command,
+        }
