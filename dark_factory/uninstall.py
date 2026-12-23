@@ -30,6 +30,8 @@ DARK_FACTORY_MANAGED_FILES: tuple[str, ...] = (
     ".github/workflows/pr-governance.yml",
     ".github/workflows/project-sync.yml",
     ".github/workflows/deploy.yml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/holdout.yml",
     ".github/dependabot.yml",
     ".github/release.yml",
     ".github/copilot-instructions.md",
@@ -286,24 +288,6 @@ def uninstall_repository(
             rev_status = "warn"
             rev_notes.append(f"repo PATCH HTTP {exc.status}")
 
-        if not is_private:
-            try:
-                github_request(
-                    "PATCH",
-                    f"/repos/{repo}",
-                    token=token,
-                    data={
-                        "security_and_analysis": {
-                            "secret_scanning": {"status": "disabled"},
-                            "secret_scanning_push_protection": {"status": "disabled"},
-                        }
-                    },
-                    api_base=api_base,
-                )
-                rev_notes.append("secret_scanning=disabled")
-            except GitHubAPIError as exc:
-                rev_notes.append(f"secret_scanning skipped (HTTP {exc.status})")
-
         for label, ep in (
             ("dependabot_security_updates", f"/repos/{repo}/automated-security-fixes"),
             ("dependabot_alerts", f"/repos/{repo}/vulnerability-alerts"),
@@ -328,20 +312,27 @@ def uninstall_repository(
             rev_status = "warn"
             rev_notes.append(f"actions/permissions HTTP {exc.status}")
 
+        # Intentionally keep default_workflow_permissions=read and secret_scanning unchanged
+        # so uninstalling Dark Factory never downgrades baseline GitHub security posture.
+        rev_notes.append("secret_scanning & workflow_permissions left safe")
+
         try:
-            github_request(
-                "PUT",
-                f"/repos/{repo}/actions/permissions/workflow",
-                token=token,
-                data={
-                    "default_workflow_permissions": "write",
-                    "can_approve_pull_request_reviews": False,
-                },
-                api_base=api_base,
+            _, existing_rulesets = github_request(
+                "GET", f"/repos/{repo}/rulesets", token=token, api_base=api_base
             )
-            rev_notes.append("default_workflow_permissions=write")
+            if isinstance(existing_rulesets, list):
+                for rs in existing_rulesets:
+                    if isinstance(rs, dict) and rs.get("name") == "dark-factory-release-tags" and rs.get("id"):
+                        github_request(
+                            "DELETE",
+                            f"/repos/{repo}/rulesets/{int(rs['id'])}",
+                            token=token,
+                            api_base=api_base,
+                        )
+                        rev_notes.append("tag_ruleset=deleted")
         except GitHubAPIError as exc:
-            rev_notes.append(f"workflow_permissions kept (HTTP {exc.status})")
+            if exc.status not in (403, 404):
+                rev_notes.append(f"tag_ruleset HTTP {exc.status}")
 
         if not is_private:
             try:
@@ -482,6 +473,8 @@ def build_uninstall_preview(
             fallback_names.append(r)
         if bp:
             fallback_names.append(f"{bp.org_name}/{bp.central_gate_repo_name}")
+            if bp.create_org_dot_github and bp.account_type == "organization":
+                fallback_names.append(f"{bp.org_name}/.github")
             for s in bp.starter_repos:
                 fallback_names.append(f"{bp.org_name}/{s.name}")
                 if s.create_holdout:
@@ -497,7 +490,7 @@ def build_uninstall_preview(
 
     sel_set = {r.strip().lower() for r in (selected_repos or []) if r and r.strip()}
     del_set = {r.strip().lower() for r in (delete_repos or []) if r and r.strip()}
-    role_order = {"app": 0, "other": 1, "holdout": 2, "platform-gates": 3}
+    role_order = {"app": 0, "other": 1, "org-health": 2, "holdout": 3, "platform-gates": 4}
 
     repos_out: list[dict[str, Any]] = []
     for item in sorted(
@@ -505,7 +498,11 @@ def build_uninstall_preview(
         key=lambda x: (role_order.get(x["role"], 9), x["repo"].lower()),
     ):
         rl = item["repo"].lower()
-        included = (rl in sel_set) if mode == "selected" else (True if not sel_set else rl in sel_set)
+        included = (
+            (rl in sel_set)
+            if mode == "selected"
+            else (True if selected_repos is None else rl in sel_set)
+        )
         action = "delete" if rl in del_set else "revert"
         repos_out.append({**item, "selected": included, "action": action})
 
@@ -695,8 +692,23 @@ def execute_uninstall(
                     }
                 )
 
-    # 2. Full mode: uninstall Coder App FIRST, then Admin Provisioner App LAST
-    if mode == "full":
+    # 2. Full mode: uninstall Coder App FIRST, then Admin Provisioner App LAST.
+    # Anti-orphan guardrail: if Step 1 failed to revert/delete any repository, keep
+    # both GitHub Apps & local keys intact so the user can retry without losing access.
+    repo_phase_passed = passed
+    if mode == "full" and not repo_phase_passed:
+        steps.append(
+            {
+                "id": "apps-preserved",
+                "title": "Preserved GitHub Apps & local keys",
+                "status": "warn",
+                "detail": (
+                    "Skipped uninstalling GitHub Apps and deleting local keys because one or more "
+                    "repository cleanup steps failed. Resolve the failure and re-run Uninstall."
+                ),
+            }
+        )
+    elif mode == "full":
         retired_names: list[str] = []
         if profile.app_id and profile.installation_id and store.has_private_key(cleaned):
             ok, detail = delete_app_installation(
@@ -733,7 +745,16 @@ def execute_uninstall(
 
     # 3. Local cleanup (full) OR prune selected repos from profile (selected)
     local_cleanup: dict[str, Any] = {"removed_home_dir": False, "sealed_cleanup_command": None}
-    if mode == "full" and delete_local_profile:
+    if mode == "full" and delete_local_profile and not repo_phase_passed:
+        steps.append(
+            {
+                "id": "local-cleanup",
+                "title": "Remove local profile & private keys",
+                "status": "warn",
+                "detail": "Skipped deleting local profile & keys because repository cleanup did not fully succeed.",
+            }
+        )
+    elif mode == "full" and delete_local_profile:
         local_cleanup = store.delete_company(cleaned)
         steps.append(
             {

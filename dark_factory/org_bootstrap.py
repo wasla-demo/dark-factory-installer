@@ -11,6 +11,7 @@ Handles:
 from __future__ import annotations
 
 import base64
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -109,6 +110,13 @@ def render_platform_gates_files(
         f"pinned 40-character commit SHA with the latest commit on `main`.\n\n"
         f"Never use floating branch refs or inherit all repository secrets.\n"
     )
+    for rel_key in list(files.keys()):
+        if rel_key.startswith("examples/") and rel_key.endswith(".yml"):
+            ex_txt = files[rel_key].replace("ORG_NAME/platform-gates", full_repo)
+            ex_txt = ex_txt.replace("ORG_NAME", org)
+            ex_txt = re.sub(r"@[0-9a-f]{40}", f"@{ref}", ex_txt)
+            ex_txt = re.sub(r"(gates_ref:\s*)[0-9a-f]{40}", rf"\g<1>{ref}", ex_txt)
+            files[rel_key] = ex_txt
     for tier in ("1", "2", "3"):
         files[f"examples/caller-tier-{tier}.yml"] = _render_caller_example(
             full_gate_repo=full_repo, tier=tier, ref=ref
@@ -169,6 +177,35 @@ def _render_quality_caller(*, central_gate_repo: str, central_gate_ref: str, sta
     )
 
 
+def _render_holdout_caller(
+    *,
+    central_gate_repo: str,
+    central_gate_ref: str,
+    holdout_repo: str,
+    port: int = 8000,
+    health_path: str = "/health",
+) -> str:
+    return (
+        "name: holdout\n\n"
+        f"# Black-box private holdout gate pinned to {central_gate_repo}.\n"
+        "on:\n"
+        "  pull_request:\n"
+        "  push:\n"
+        "    branches: [main]\n\n"
+        "permissions:\n"
+        "  contents: read\n\n"
+        "jobs:\n"
+        "  holdout:\n"
+        f"    uses: {central_gate_repo}/.github/workflows/holdout-gate.yml@{central_gate_ref}\n"
+        "    with:\n"
+        f"      holdout_repo: {holdout_repo}\n"
+        f"      port: \"{int(port)}\"\n"
+        f"      health_path: {health_path}\n"
+        "    secrets:\n"
+        "      HOLDOUT_TOKEN: ${{ secrets.HOLDOUT_TOKEN }}\n"
+    )
+
+
 def _render_deploy_caller(
     *,
     central_gate_repo: str,
@@ -198,16 +235,24 @@ def _render_deploy_caller(
     if not uses_container:
         with_lines.append("      build_image: false")
     if provider == "ssh-docker":
-        host = (endpoint or "").strip() or "app.example.com"
-        with_lines.append(f"      deploy_host: {host}")
+        host = (endpoint or "").strip()
+        with_lines.append(f"      deploy_host: {host}" if host else "      deploy_host: ${{ vars.DEPLOY_HOST }}")
+        with_lines.append("      deploy_user: ${{ vars.DEPLOY_USER || 'deploy' }}")
+        with_lines.append("      deploy_app_dir: ${{ vars.DEPLOY_APP_DIR || '/srv/app' }}")
     elif provider == "aws":
         with_lines.append(f"      aws_region: {(region or '').strip() or 'us-east-1'}")
+        with_lines.append("      aws_ecs_cluster: ${{ vars.AWS_ECS_CLUSTER }}")
+        with_lines.append("      aws_ecs_service: ${{ vars.AWS_ECS_SERVICE }}")
     elif provider == "gcp":
         with_lines.append(f"      gcp_region: {(region or '').strip() or 'us-central1'}")
         if endpoint and endpoint.strip():
             with_lines.append(f"      gcp_service_name: {endpoint.strip()}")
+        else:
+            with_lines.append("      gcp_service_name: ${{ vars.GCP_SERVICE_NAME }}")
     elif provider == "kubernetes":
         with_lines.append(f"      k8s_namespace: {(region or '').strip() or 'default'}")
+        with_lines.append("      k8s_deployment: ${{ vars.K8S_DEPLOYMENT }}")
+        with_lines.append("      k8s_container: ${{ vars.K8S_CONTAINER || 'app' }}")
     elif provider == "cloudflare":
         with_lines.append("      cloudflare_command: npx --yes wrangler deploy")
     if health_url and health_url.strip():
@@ -679,9 +724,19 @@ def render_starter_app_files(
             'const nextConfig = { output: "standalone" };\n'
             "export default nextConfig;\n"
         )
-        files["app/api/health/route.ts"] = (
+        files["app/api/health/route.js"] = (
             "export async function GET() {\n"
             '  return Response.json({ status: "ok" });\n'
+            "}\n"
+        )
+        files["app/layout.js"] = (
+            "export default function RootLayout({ children }) {\n"
+            '  return <html lang="en"><body>{children}</body></html>;\n'
+            "}\n"
+        )
+        files["app/page.js"] = (
+            "export default function HomePage() {\n"
+            f'  return <main><h1>{spec.name}</h1><p>Protected by Dark Factory.</p></main>;\n'
             "}\n"
         )
         files["test/health.test.mjs"] = (
@@ -695,10 +750,13 @@ def render_starter_app_files(
             "COPY package.json ./\n"
             "RUN npm install --no-audit --no-fund\n"
             "COPY . .\n"
-            "RUN npm run build\n"
+            "RUN npm run build \\\n"
+            "    && cp -r .next/static .next/standalone/.next/static \\\n"
+            "    && chown -R node:node /app\n"
+            "ENV PORT=8000 HOSTNAME=0.0.0.0 NODE_ENV=production\n"
             "USER node\n"
-            "EXPOSE 3000\n"
-            'CMD ["npm", "run", "start"]\n'
+            "EXPOSE 8000\n"
+            'CMD ["node", ".next/standalone/server.js"]\n'
         )
         files[".github/workflows/ci.yml"] = _render_quality_caller(
             central_gate_repo=central_gate_repo,
@@ -735,9 +793,11 @@ def render_starter_app_files(
             'CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]\n'
         )
         files["tests/test_health.py"] = (
+            "import unittest\n\n"
             "from app.main import health\n\n\n"
-            "def test_health_returns_ok() -> None:\n"
-            '    assert health() == {"status": "ok"}\n'
+            "class TestHealth(unittest.TestCase):\n"
+            "    def test_health_returns_ok(self) -> None:\n"
+            '        self.assertEqual(health(), {"status": "ok"})\n'
         )
         files[".github/workflows/ci.yml"] = _render_quality_caller(
             central_gate_repo=central_gate_repo,
@@ -779,6 +839,17 @@ def render_starter_app_files(
             central_gate_repo=central_gate_repo,
             central_gate_ref=central_gate_ref,
             project_url=project_url.strip(),
+        )
+
+    if holdout_repo and "Dockerfile" in files:
+        h_port = 8000
+        h_path = "/api/health" if tpl == "nextjs-app" else "/health"
+        files[".github/workflows/holdout.yml"] = _render_holdout_caller(
+            central_gate_repo=central_gate_repo,
+            central_gate_ref=central_gate_ref,
+            holdout_repo=holdout_repo,
+            port=h_port,
+            health_path=h_path,
         )
 
     files[".github/dependabot.yml"] = _render_dependabot_yml(
@@ -1357,6 +1428,8 @@ def verify_coder_scope(
             issues.append(f"AI Coder App must NOT have access to central gates repo '{r}'.")
         if rl.endswith("-holdout") or rl.endswith("_holdout"):
             issues.append(f"AI Coder App must NOT have access to private holdout repo '{r}'.")
+        if rl.endswith("/.github"):
+            issues.append(f"AI Coder App must NOT have access to org-wide health/template repo '{r}'.")
 
     forbidden_detected = sorted(k for k in FORBIDDEN_PERMISSIONS if k in perms)
     if forbidden_detected:

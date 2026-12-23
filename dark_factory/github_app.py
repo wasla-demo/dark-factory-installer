@@ -39,6 +39,7 @@ FORBIDDEN_PERMISSIONS: tuple[str, ...] = (
     "administration",
     "secrets",
     "environments",
+    "actions",
     "organization_administration",
     "organization_secrets",
 )
@@ -200,10 +201,11 @@ def create_app_jwt(
     ).encode("ascii")
 
     proc = subprocess.run(
-        ["openssl", "dgst", "-sha256", "-sign", str(private_key_path)],
+        ["openssl", "dgst", "-sha256", "-sign", str(private_key_path), "-passin", "pass:"],
         input=signing_input,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=15,
         check=False,
     )
     if proc.returncode != 0:
@@ -245,7 +247,13 @@ def github_request(
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()
-            parsed = json.loads(raw.decode("utf-8")) if raw else None
+            if not raw:
+                parsed = None
+            else:
+                try:
+                    parsed = json.loads(raw.decode("utf-8"))
+                except json.JSONDecodeError:
+                    parsed = {"raw": raw.decode("utf-8", errors="replace")}
             return resp.status, parsed
     except urllib.error.HTTPError as exc:
         try:
@@ -315,9 +323,10 @@ def mint_installation_token(
     if permissions:
         body["permissions"] = permissions
 
+    inst_id = int(installation_id)
     _, payload = github_request(
         "POST",
-        f"/app/installations/{installation_id}/access_tokens",
+        f"/app/installations/{inst_id}/access_tokens",
         token=jwt_token,
         data=body if body else None,
         api_base=api_base,

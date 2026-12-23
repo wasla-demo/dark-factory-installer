@@ -284,7 +284,7 @@
         <div class="grid-2">
           <div>
             <label for="bSlug">Local Profile Slug</label>
-            <input id="bSlug" placeholder="acme-corp" />
+            <input id="bSlug" placeholder="acme-corp" oninput="this.dataset.touched='1'" />
           </div>
           <div>
             <label for="bOrg">GitHub Organization / Account Name</label>
@@ -456,6 +456,8 @@
         <div class="perms">
           <span class="pill allow">✓ Administration: Write (creates repos &amp; locks main)</span>
           <span class="pill allow">✓ Contents + Workflows + PRs: Write</span>
+          <span class="pill allow">✓ Issues: Write (labels &amp; milestones)</span>
+          <span class="pill allow">✓ Org Projects: Write (Project v2 board)</span>
           <span class="pill allow">✓ Vulnerability Alerts: Write</span>
           <span class="pill deny">✗ Secrets / Environments: No Access</span>
           <span class="pill deny">✗ Never Given to AI Coding Agents</span>
@@ -572,8 +574,8 @@
             </div>
           </div>
           <div style="margin-top:10px;">
-            <label for="sValue">Value (cleared immediately after sending)</label>
-            <input id="sValue" type="password" autocomplete="off" placeholder="Paste token value…" />
+            <label for="sValue">Value (supports multi-line SSH keys; cleared immediately after sending)</label>
+            <textarea id="sValue" rows="3" autocomplete="off" spellcheck="false" placeholder="Paste token or multi-line SSH key value…" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;"></textarea>
           </div>
           <div class="actions" style="margin-top:12px;">
             <button class="primary" onclick="pushSecretUI()">Push via local gh CLI</button>
@@ -882,6 +884,7 @@ function onDeployProviderChange() {
     epInput.placeholder = meta.endpoint_placeholder || '';
   } else {
     epWrap.style.display = 'none';
+    epInput.value = '';
   }
   if (meta.region_label) {
     regWrap.style.display = '';
@@ -889,6 +892,7 @@ function onDeployProviderChange() {
     regInput.placeholder = meta.region_placeholder || '';
   } else {
     regWrap.style.display = 'none';
+    regInput.value = '';
   }
 }
 
@@ -1004,13 +1008,35 @@ function updateBlueprintWarnings() {
     : '';
 }
 
+function _clearTransientPanels() {
+  UNINSTALL_REPOS = [];
+  document.getElementById('uConfirmSlug').value = '';
+  document.getElementById('sRepo').value = '';
+  document.getElementById('mRepo').value = '';
+  document.getElementById('mCentral').value = '';
+  document.getElementById('mOwners').value = '';
+  [
+    'bootstrapOutput', 'coderScopeOutput', 'secretsOutput', 'verifyOutput',
+    'manageOutput', 'scaffoldOutput', 'uninstallOutput', 'uninstallLinks'
+  ].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = ''; });
+  ['uninstallPreviewBox', 'uninstallCompleteCard', 'uProgressWrap'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = 'none';
+  });
+  renderUninstallRepoRows();
+  updateUninstallButton();
+}
+
 function startNewOrg() {
   ACTIVE = null;
+  window._LAST_SELECTED_SLUG = null;
+  _clearTransientPanels();
   document.getElementById('activeCompany').value = '';
   document.getElementById('bSlug').value = '';
   document.getElementById('bSlug').dataset.touched = '';
   document.getElementById('bOrg').value = '';
   document.getElementById('bOwners').value = '';
+  document.getElementById('bOwners').dataset.autoFilled = '';
   document.getElementById('bApprovals').value = '1';
   document.getElementById('bPlan').value = 'free';
   document.getElementById('bAccountType').value = 'organization';
@@ -1040,6 +1066,10 @@ function startNewOrg() {
 function selectCompany(slug) {
   ACTIVE = STATE.companies.find(c => c.slug === slug) || null;
   if (!ACTIVE) { startNewOrg(); return; }
+  if (window._LAST_SELECTED_SLUG && window._LAST_SELECTED_SLUG !== ACTIVE.slug) {
+    _clearTransientPanels();
+  }
+  window._LAST_SELECTED_SLUG = ACTIVE.slug;
   document.getElementById('activeCompany').value = ACTIVE.slug;
   const bp = ACTIVE.blueprint || {
     org_name: ACTIVE.owner,
@@ -1138,7 +1168,10 @@ function renderReviewerChips() {
   el.innerHTML = parts.join('') + (data.detail ? `<span class="tiny" style="width:100%;margin-top:2px;">${esc(data.detail)}</span>` : '');
 }
 
+window._REVIEWER_SEQ = 0;
+
 async function autoDetectReviewers(forceFill = false) {
+  const seq = ++window._REVIEWER_SEQ;
   const org = document.getElementById('bOrg').value.trim();
   const acctType = document.getElementById('bAccountType').value || 'organization';
   const el = document.getElementById('reviewerChips');
@@ -1146,19 +1179,24 @@ async function autoDetectReviewers(forceFill = false) {
   try {
     const res = await fetch(`/api/github/reviewers?org=${encodeURIComponent(org)}&account_type=${encodeURIComponent(acctType)}`);
     const data = await res.json();
+    if (seq !== window._REVIEWER_SEQ) return;
     if (!res.ok) {
       if (forceFill) showBanner(data.error || 'Could not auto-fill reviewers.', 'warn');
       return;
     }
     window._REVIEWER_DISCOVERY = data;
     const ownersInput = document.getElementById('bOwners');
-    if ((forceFill || !ownersInput.value.trim()) && (data.suggested || []).length) {
-      ownersInput.value = data.suggested.join(' ');
+    const canReplace = !ownersInput.value.trim() || ownersInput.dataset.autoFilled === ownersInput.value.trim();
+    if ((forceFill || canReplace) && (data.suggested || []).length) {
+      const nextVal = data.suggested.join(' ');
+      ownersInput.value = nextVal;
+      ownersInput.dataset.autoFilled = nextVal;
       updateBlueprintWarnings();
-      if (forceFill) showBanner(`Auto-filled CODEOWNERS: ${data.suggested.join(' ')}`, 'ok');
+      if (forceFill) showBanner(`Auto-filled CODEOWNERS: ${nextVal}`, 'ok');
     }
     renderReviewerChips();
   } catch (err) {
+    if (seq !== window._REVIEWER_SEQ) return;
     if (forceFill) showBanner('Could not query reviewers: ' + err.message, 'warn');
   }
 }
@@ -1254,7 +1292,9 @@ function renderContext() {
   const bCNext = document.getElementById('btnCoderNext');
 
   const allowList = starters.map(r => `${ACTIVE.owner}/${r.name}`);
-  const denyList = [gateFull].concat(starters.filter(r => r.create_holdout).map(r => `${ACTIVE.owner}/${r.name}-holdout`));
+  const denyList = [gateFull]
+    .concat(bp.create_org_dot_github !== false && ACTIVE.account_type === 'organization' ? [`${ACTIVE.owner}/.github`] : [])
+    .concat(starters.filter(r => r.create_holdout).map(r => `${ACTIVE.owner}/${r.name}-holdout`));
   const noReposEl = document.getElementById('coderNoReposWarn');
   if (allowList.length === 0) {
     noReposEl.innerHTML = `<div class="warn-box"><div><strong>No app repositories exist in your Blueprint yet.</strong></div><div class="tiny" style="color:#fde68a;margin-top:4px;">GitHub won't save <em>Only select repositories</em> with 0 repos selected, and you must NEVER install the AI Coder App on <strong>All repositories</strong> or on <code>${esc(gateFull)}</code>. Add your first app repo in Step 1 and run Bootstrap first, then select only that repo here.</div><div class="actions" style="margin-top:8px;"><button class="primary sm" onclick="goStep('blueprint');if(!STARTER_REPOS.length)addStarterRow();">+ Add 1st App Repo in Step 1 →</button></div></div>`;
@@ -1420,7 +1460,8 @@ async function saveBlueprint() {
     if (!slug || !bp.org_name) throw new Error('Both Profile Slug and GitHub Organization name are required.');
     const data = await apiPost('/api/blueprint', { slug, blueprint: bp });
     STATE.companies = data.companies;
-    populateCompanies(slug);
+    const savedSlug = (data.company && data.company.slug) ? data.company.slug : slug.toLowerCase();
+    populateCompanies(savedSlug);
     showBanner(`Blueprint saved for ${bp.org_name}! Next: create & install your Owner Provisioner App.`, data.warnings && data.warnings.length ? 'warn' : 'ok');
     goStep('admin');
   } catch (err) {
@@ -1482,6 +1523,19 @@ async function runBootstrapOrg() {
     STATE.companies = data.companies;
     populateCompanies(ACTIVE.slug);
     renderStepsList('bootstrapOutput', data.steps || []);
+    const bOut = document.getElementById('bootstrapOutput');
+    if (data.project_board && data.project_board.project_url && String(data.project_board.project_url).startsWith('https://')) {
+      const linkHtml = `<div class="check-item pass"><strong>[✓]</strong><div><div><strong>GitHub Project v2 Board</strong></div><div class="tiny"><a class="link-btn" style="margin-top:4px;" href="${esc(data.project_board.project_url)}" target="_blank" rel="noopener">Open Project Board ↗</a></div></div></div>`;
+      bOut.insertAdjacentHTML('beforeend', linkHtml);
+    }
+    if (data.org_posture && Array.isArray(data.org_posture.items) && data.org_posture.items.length) {
+      const postureHtml = data.org_posture.items.map(it => {
+        const st = it.status || 'info';
+        const icons = { pass: '✓', fail: '✗', warn: '!', skip: '–', info: 'i' };
+        return `<div class="check-item ${esc(st)}"><strong>[${esc(icons[st] || '?')}]</strong><div><div><strong>${esc(it.title || it.id || '')}</strong></div><div class="tiny">${esc(it.detail || '')}</div></div></div>`;
+      }).join('');
+      bOut.insertAdjacentHTML('beforeend', postureHtml);
+    }
     showBanner(
       data.passed
         ? `Organization bootstrapped! platform-gates pinned @ ${(data.central_gate_ref || '').slice(0, 12)}.`
@@ -1591,10 +1645,16 @@ async function runVerifyFleet() {
         items.push({ status: it.status || 'info', title: it.title || it.id, detail: it.detail || '' });
       });
     }
-    if (data.project_url) {
-      items.push({ status: 'pass', title: 'GitHub Project v2 Board', detail: data.project_url });
+    if (data.project_url && String(data.project_url).startsWith('https://')) {
+      items.push({ status: 'pass', title: 'GitHub Project v2 Board', detail: data.project_url, link: data.project_url });
     }
-    renderStepsList('verifyOutput', items);
+    renderStepsList('verifyOutput', items.filter(it => !it.link));
+    if (data.project_url && String(data.project_url).startsWith('https://')) {
+      document.getElementById('verifyOutput').insertAdjacentHTML(
+        'beforeend',
+        `<div class="check-item pass"><strong>[✓]</strong><div><div><strong>GitHub Project v2 Board</strong></div><div class="tiny"><a class="link-btn" style="margin-top:4px;" href="${esc(data.project_url)}" target="_blank" rel="noopener">Open Project Board ↗</a></div></div></div>`
+      );
+    }
     showBanner(data.passed ? 'Fleet verification passed!' : 'Fleet verification found issues to review.', data.passed ? 'ok' : 'warn');
   } catch (err) {
     showBanner(err.message, 'bad');
@@ -1606,6 +1666,7 @@ async function exportBlueprintUI() {
   try {
     const res = await fetch('/api/blueprint/export?company=' + encodeURIComponent(ACTIVE.slug));
     const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
     const blob = new Blob([JSON.stringify(data, null, 2) + '\n'], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1727,7 +1788,7 @@ function setUninstallMode(mode) {
   document.getElementById('uModeSelected').classList.toggle('active', UNINSTALL_MODE === 'selected');
   document.getElementById('uModeFull').classList.toggle('active', UNINSTALL_MODE === 'full');
   document.getElementById('uDeleteLocalWrap').style.display = UNINSTALL_MODE === 'full' ? 'flex' : 'none';
-  if (ACTIVE) loadUninstallPreview(false);
+  if (ACTIVE) loadUninstallPreview(false, UNINSTALL_MODE === 'full');
 }
 
 function updateUninstallButton() {
@@ -1742,7 +1803,7 @@ function renderUninstallRepoRows() {
     tbody.innerHTML = '<tr><td colspan="5" class="tiny" style="padding:10px 4px;">No repositories found for this profile.</td></tr>';
     return;
   }
-  const roleColor = { 'platform-gates': 'warn', holdout: 'deny', app: 'allow', other: 'allow' };
+  const roleColor = { 'platform-gates': 'warn', 'org-health': 'warn', holdout: 'deny', app: 'allow', other: 'allow' };
   tbody.innerHTML = UNINSTALL_REPOS.map((r, i) => `
     <tr>
       <td style="text-align:center;">
@@ -1775,16 +1836,16 @@ function getUninstallSelectionPayload() {
   };
 }
 
-async function loadUninstallPreview(showCard = true) {
+async function loadUninstallPreview(showCard = true, resetSelection = false) {
   if (!ACTIVE) { showBanner('Select a company first.', 'warn'); return; }
   document.getElementById('uConfirmHint').textContent = ACTIVE.slug;
   try {
-    const existingSel = UNINSTALL_REPOS.filter(r => r.selected).map(r => r.repo);
+    const existingSel = resetSelection ? [] : UNINSTALL_REPOS.filter(r => r.selected).map(r => r.repo);
     const existingDel = UNINSTALL_REPOS.filter(r => r.selected && r.action === 'delete').map(r => r.repo);
     const data = await apiPost('/api/uninstall/preview', {
       company: ACTIVE.slug,
       mode: UNINSTALL_MODE,
-      selected_repos: existingSel.length ? existingSel : null,
+      selected_repos: resetSelection ? null : (existingSel.length ? existingSel : null),
       delete_repos: existingDel,
       remove_files: document.getElementById('uRemoveFiles').checked,
       revert_settings: document.getElementById('uRevertSettings').checked,
@@ -1939,7 +2000,7 @@ async function finishUninstallUI() {
     report = await verifyCleanUninstallUI();
   } catch (_) {}
   const completeCard = document.getElementById('uninstallCompleteCard');
-  const ok = !report || report.passed;
+  const ok = Boolean(report && report.passed);
   completeCard.innerHTML =
     `<div style="display:flex;align-items:center;gap:14px;">`
     + `<div class="complete-icon">${ok ? '✓' : '!'}</div>`
@@ -1981,6 +2042,9 @@ async function copyAppSlug(btn) {
   else if (qs.get('admin_created')) showBanner('Owner Provisioner App created! Now install it on ALL repositories.', 'ok');
   else if (qs.get('installed')) showBanner('AI Coder App installed! Click Verify Coder Scope.', 'ok');
   else if (qs.get('created')) showBanner('AI Coder App created! Now install it on SELECTED app repos only.', 'ok');
+  if (window.location.search) {
+    window.history.replaceState({}, document.title, window.location.pathname);
+  }
   renderStarterRows();
   loadState(company, step).catch(e => showBanner(e.message, 'bad'));
 })();

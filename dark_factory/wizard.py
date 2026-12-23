@@ -9,8 +9,10 @@ Security properties:
 
 from __future__ import annotations
 
+import html as _html
 import json
 import secrets
+import subprocess
 import threading
 import urllib.parse
 from http import HTTPStatus
@@ -199,6 +201,7 @@ class WizardState:
         self.store.save_profile(profile)
         return profile
 
+    @staticmethod
     def _manage_installation_url(
         owner: str, account_type: str, installation_id: int | None
     ) -> str | None:
@@ -301,8 +304,21 @@ def make_handler(wizard_state: WizardState):
             self.send_header("Location", location)
             self.end_headers()
 
+        def _check_host(self) -> bool:
+            host_hdr = (self.headers.get("Host") or "").strip().lower()
+            if not host_hdr:
+                return True
+            # Strip optional port (handling bracketed IPv6 like [::1]:4199).
+            if host_hdr.startswith("["):
+                host_only = host_hdr.split("]", 1)[0].lstrip("[")
+            else:
+                host_only = host_hdr.split(":", 1)[0]
+            return host_only in ("127.0.0.1", "localhost", "::1")
+
         def _read_json_body(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length", "0"))
+            if length < 0:
+                raise ValueError("Invalid Content-Length.")
             if length > 256_000:
                 raise ValueError("Request body too large.")
             raw = self.rfile.read(length) if length else b"{}"
@@ -316,13 +332,16 @@ def make_handler(wizard_state: WizardState):
             return secrets.compare_digest(header_tok, wizard_state.csrf_token)
 
         def do_GET(self) -> None:
+            if not self._check_host():
+                self._send_json({"error": "Invalid Host header (localhost only)."}, status=403)
+                return
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
 
             if parsed.path == "/":
                 html = TEMPLATE_PATH.read_text(encoding="utf-8")
                 html = html.replace("__CSRF_TOKEN__", wizard_state.csrf_token)
-                html = html.replace("__CONFIG_ROOT__", str(wizard_state.store.root))
+                html = html.replace("__CONFIG_ROOT__", _html.escape(str(wizard_state.store.root)))
                 self._send_html(html)
                 return
 
@@ -358,6 +377,8 @@ def make_handler(wizard_state: WizardState):
                 acct_type = (qs.get("account_type") or ["organization"])[0]
                 try:
                     self._send_json(discover_org_reviewers(org, account_type=acct_type))
+                except subprocess.TimeoutExpired:
+                    self._send_json({"error": "Timed out querying GitHub CLI for reviewers."}, status=504)
                 except ValueError as exc:
                     self._send_json({"error": str(exc)}, status=400)
                 return
@@ -424,15 +445,16 @@ def make_handler(wizard_state: WizardState):
 
             if parsed.path == "/callback/installed":
                 inst_raw = (qs.get("installation_id") or [""])[0]
-                slug = (qs.get("company") or [""])[0] or wizard_state.last_company
-                if not slug:
+                raw_slug = (qs.get("company") or [""])[0] or wizard_state.last_company
+                if not raw_slug:
                     companies = wizard_state.store.list_companies()
                     if companies:
-                        slug = companies[-1].slug
-                if not slug:
+                        raw_slug = companies[-1].slug
+                if not raw_slug:
                     self._redirect("/?error=No+company+profile+found+for+installation")
                     return
                 try:
+                    slug = validate_slug(raw_slug)
                     inst_id = int(inst_raw) if inst_raw.isdigit() else None
                     profile = wizard_state.sync_company_installation(slug, installation_id=inst_id)
                     next_step = "coder" if profile.blueprint else "verify"
@@ -442,21 +464,22 @@ def make_handler(wizard_state: WizardState):
                 except Exception as exc:
                     msg = urllib.parse.quote(f"Installation sync failed: {exc}")
                     self._redirect(
-                        f"/?step=install&company={urllib.parse.quote(slug)}&error={msg}"
+                        f"/?step=install&company={urllib.parse.quote(raw_slug)}&error={msg}"
                     )
                 return
 
             if parsed.path == "/callback/admin-installed":
                 inst_raw = (qs.get("installation_id") or [""])[0]
-                slug = (qs.get("company") or [""])[0] or wizard_state.last_company
-                if not slug:
+                raw_slug = (qs.get("company") or [""])[0] or wizard_state.last_company
+                if not raw_slug:
                     companies = wizard_state.store.list_companies()
                     if companies:
-                        slug = companies[-1].slug
-                if not slug:
+                        raw_slug = companies[-1].slug
+                if not raw_slug:
                     self._redirect("/?error=No+company+profile+found+for+provisioner+installation")
                     return
                 try:
+                    slug = validate_slug(raw_slug)
                     inst_id = int(inst_raw) if inst_raw.isdigit() else None
                     profile = wizard_state.sync_admin_installation(slug, installation_id=inst_id)
                     next_step = "bootstrap" if profile.blueprint else "onboard"
@@ -466,13 +489,16 @@ def make_handler(wizard_state: WizardState):
                 except Exception as exc:
                     msg = urllib.parse.quote(f"Provisioner sync failed: {exc}")
                     self._redirect(
-                        f"/?step=onboard&company={urllib.parse.quote(slug)}&error={msg}"
+                        f"/?step=onboard&company={urllib.parse.quote(raw_slug)}&error={msg}"
                     )
                 return
 
             self._send_json({"error": "Not found"}, status=404)
 
         def do_POST(self) -> None:
+            if not self._check_host():
+                self._send_json({"error": "Invalid Host header (localhost only)."}, status=403)
+                return
             if not self._check_csrf():
                 self._send_json({"error": "Invalid CSRF token"}, status=403)
                 return
@@ -566,10 +592,11 @@ def make_handler(wizard_state: WizardState):
                         all(r["passed"] for r in report["repos"])
                     )
                     proj_board = report.get("project_board") or {}
-                    if proj_board.get("project_url"):
-                        st["project_url"] = proj_board["project_url"]
-                    if proj_board.get("project_number") is not None:
-                        st["project_number"] = proj_board["project_number"]
+                    if proj_board.get("status") == "pass" and proj_board.get("project_id"):
+                        if proj_board.get("project_url"):
+                            st["project_url"] = proj_board["project_url"]
+                        if proj_board.get("project_number") is not None:
+                            st["project_number"] = proj_board["project_number"]
                     profile.bootstrap_state = st
                     wizard_state.store.save_profile(profile)
                     report["companies"] = wizard_state.serialize_companies()
@@ -638,15 +665,15 @@ def make_handler(wizard_state: WizardState):
                         st["secrets_done"] = True
                         profile.bootstrap_state = st
                         wizard_state.store.save_profile(profile)
-                    self._send_json(
-                        {
-                            "passed": ok,
-                            "detail": detail,
-                            "companies": wizard_state.serialize_companies(),
-                            "next_step": compute_next_step(profile),
-                        },
-                        status=200 if ok else 400,
-                    )
+                    payload_out: dict[str, Any] = {
+                        "passed": ok,
+                        "detail": detail,
+                        "companies": wizard_state.serialize_companies(),
+                        "next_step": compute_next_step(profile),
+                    }
+                    if not ok:
+                        payload_out["error"] = detail
+                    self._send_json(payload_out, status=200 if ok else 400)
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, status=400)
                 return
@@ -755,6 +782,7 @@ def make_handler(wizard_state: WizardState):
                                 installation_id=profile.installation_id,
                                 repo=repo,
                                 holdout_repo=holdout,
+                                default_branch=bp.default_branch if bp else "main",
                                 api_base=wizard_state.api_base,
                             )
                             proofs.append(pr.to_dict())
@@ -784,6 +812,8 @@ def make_handler(wizard_state: WizardState):
                                 repo=repo,
                                 token=admin_tok,
                                 tier=tier,
+                                branch=bp.default_branch if bp else "main",
+                                central_gate_repo=profile.central_gate_repo,
                                 api_base=wizard_state.api_base,
                             )
                             audits.append(rep.to_dict())
@@ -795,6 +825,9 @@ def make_handler(wizard_state: WizardState):
                             account_type=profile.account_type,
                             api_base=wizard_state.api_base,
                         )
+
+                    if not proofs and not audits and scope_res is None:
+                        passed = False
 
                     st = dict(profile.bootstrap_state or {})
                     st["fleet_verified"] = passed
@@ -845,12 +878,13 @@ def make_handler(wizard_state: WizardState):
                     state = wizard_state.register_pending(
                         slug, owner, account_type, role=role
                     )
+                    q_slug = urllib.parse.quote(slug, safe="")
                     if role == "admin":
                         manifest = build_provisioner_app_manifest(
                             app_name=app_name,
                             homepage_url=homepage,
                             redirect_url=f"{wizard_state.base_url}/callback/manifest",
-                            setup_url=f"{wizard_state.base_url}/callback/admin-installed",
+                            setup_url=f"{wizard_state.base_url}/callback/admin-installed?company={q_slug}",
                             public=False,
                         )
                     else:
@@ -858,7 +892,7 @@ def make_handler(wizard_state: WizardState):
                             app_name=app_name,
                             homepage_url=homepage,
                             redirect_url=f"{wizard_state.base_url}/callback/manifest",
-                            setup_url=f"{wizard_state.base_url}/callback/installed",
+                            setup_url=f"{wizard_state.base_url}/callback/installed?company={q_slug}",
                             public=False,
                         )
                     action_url = manifest_registration_url(owner, account_type, state)
@@ -945,19 +979,37 @@ def make_handler(wizard_state: WizardState):
                     if "/" not in repo:
                         raise ValueError("repo must be in owner/name format.")
                     profile = wizard_state.store.load_profile(slug)
-                    if not profile.app_id or not profile.installation_id:
+                    admin_key, loc = wizard_state.store.resolve_admin_key_path(slug)
+                    if (
+                        profile.admin_app_id
+                        and profile.admin_installation_id
+                        and admin_key is not None
+                        and loc != "sealed_unreadable"
+                    ):
+                        minted = mint_installation_token(
+                            profile.admin_app_id,
+                            admin_key,
+                            profile.admin_installation_id,
+                            repositories=[repo],
+                            api_base=wizard_state.api_base,
+                        )
+                    elif profile.app_id and profile.installation_id:
+                        minted = mint_installation_token(
+                            profile.app_id,
+                            wizard_state.store.key_path(slug),
+                            profile.installation_id,
+                            repositories=[repo],
+                            api_base=wizard_state.api_base,
+                        )
+                    else:
                         raise ValueError(f"Company {slug!r} is not installed yet.")
-                    minted = mint_installation_token(
-                        profile.app_id,
-                        wizard_state.store.key_path(slug),
-                        profile.installation_id,
-                        repositories=[repo],
-                        api_base=wizard_state.api_base,
-                    )
+                    bp = OrgBlueprint.from_dict(profile.blueprint) if profile.blueprint else None
                     report = audit_repository(
                         repo=repo,
                         token=minted.token,
                         tier=tier,
+                        branch=bp.default_branch if bp else "main",
+                        central_gate_repo=profile.central_gate_repo,
                         api_base=wizard_state.api_base,
                     )
                     profile.last_audit_passed = bool(report.total > 0 and report.score == report.total)
@@ -1034,6 +1086,8 @@ def make_handler(wizard_state: WizardState):
                         branch=branch,
                         holdout_repo=holdout,
                         required_checks=custom_checks,
+                        required_approvals=profile.required_approvals,
+                        github_plan=profile.github_plan,
                         scaffold_mode="skip" if lock_only else "pr",
                         overwrite_files=overwrite,
                         api_base=wizard_state.api_base,

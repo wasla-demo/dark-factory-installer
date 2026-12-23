@@ -1,0 +1,23 @@
+name: pr-governance
+
+# Example caller workflow for Dark Factory AI PR & Commit Governance.
+# Pin the exact 40-char commit SHA of your organization's platform-gates repo.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+
+jobs:
+  pr-governance:
+    uses: ORG_NAME/platform-gates/.github/workflows/pr-governance-gate.yml@727b4dfe83c31a773ea5cf68d8da10b1e25a0473
+    with:
+      gates_repo: ORG_NAME/platform-gates
+      gates_ref: 727b4dfe83c31a773ea5cf68d8da10b1e25a0473
+      require_issue: true
+      max_lines: 800
+      max_files: 25
+      block_suppressions: true

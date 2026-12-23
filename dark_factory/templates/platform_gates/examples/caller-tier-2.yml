@@ -1,0 +1,24 @@
+name: dark-factory-security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+
+jobs:
+  tier-2:
+    # Always pin a full 40-char commit SHA (never a floating branch or tag).
+    uses: ORG_NAME/platform-gates/.github/workflows/tier-2.yml@727b4dfe83c31a773ea5cf68d8da10b1e25a0473
+    with:
+      gates_repo: ORG_NAME/platform-gates
+      gates_ref: 727b4dfe83c31a773ea5cf68d8da10b1e25a0473
+      policy_path: .gates/security-policy.json
+    # Pass only explicit optional Docker Hub secrets; never inherit all repository secrets.
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

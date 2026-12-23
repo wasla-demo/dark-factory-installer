@@ -436,8 +436,8 @@ jobs:
           persist-credentials: false
       - name: Run actionlint
         run: |
-          bash <(curl -sSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
-          ./actionlint
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
 """
 
     if include_lockdown_script:
@@ -465,10 +465,12 @@ def generate_lockdown_script(
     )
     holdout_block = ""
     if holdout_repo:
+        q_holdout = shlex.quote(holdout_repo)
         holdout_block = f"""
-echo "→ Locking down private holdout repo {shlex.quote(holdout_repo)} (Actions off, Dependabot on)..."
-gh api -X PUT /repos/{holdout_repo}/actions/permissions --input - <<< '{{"enabled":false}}' >/dev/null
-gh api -X PUT /repos/{holdout_repo}/vulnerability-alerts >/dev/null
+HOLDOUT_REPO={q_holdout}
+echo "→ Locking down private holdout repo $HOLDOUT_REPO (Actions off, Dependabot on)..."
+gh api -X PUT "/repos/$HOLDOUT_REPO/actions/permissions" --input - <<< '{{"enabled":false}}' >/dev/null
+gh api -X PUT "/repos/$HOLDOUT_REPO/vulnerability-alerts" >/dev/null
 echo "  ✓ Holdout hardened"
 """
     return f"""#!/usr/bin/env bash
@@ -553,6 +555,7 @@ def audit_repository(
     token: str,
     tier: str = "1",
     branch: str = "main",
+    central_gate_repo: str | None = None,
     api_base: str = GITHUB_API_BASE,
 ) -> RepoAuditReport:
     """Audit a GitHub repository's live Dark Factory posture."""
@@ -597,12 +600,15 @@ def audit_repository(
         if sec:
             ss = (sec.get("secret_scanning") or {}).get("status")
             pp = (sec.get("secret_scanning_push_protection") or {}).get("status")
+            sec_ok = ss == "enabled" and pp == "enabled"
+            sec_status = "pass" if sec_ok else ("warn" if repo_data.get("private") is True else "fail")
             items.append(
                 AuditItem(
                     "secret-scanning",
                     "GitHub Secret Scanning & Push Protection",
-                    "pass" if ss == "enabled" and pp == "enabled" else "fail",
-                    f"secret_scanning={ss}, push_protection={pp}",
+                    sec_status,
+                    f"secret_scanning={ss}, push_protection={pp}"
+                    + (" (private repos on Free/Team may require GHAS)" if not sec_ok and repo_data.get("private") is True else ""),
                 )
             )
     except GitHubAPIError as exc:
@@ -680,7 +686,27 @@ def audit_repository(
                 )
             )
         else:
-            expected_checks = set(tier_cfg["required_checks"])
+            # Inspect full protection details when token allows so we never mistake an
+            # empty required_status_checks list for a hidden non-admin field.
+            full_prot: dict[str, Any] | None = None
+            try:
+                _, raw_fp = github_request(
+                    "GET", f"/repos/{repo}/branches/{branch}/protection", token=token, api_base=api_base
+                )
+                if isinstance(raw_fp, dict):
+                    full_prot = raw_fp
+            except GitHubAPIError:
+                full_prot = None
+
+            if full_prot is not None:
+                req_checks = (full_prot.get("required_status_checks") or {}).get("contexts") or req_checks
+
+            is_central = bool(central_gate_repo) or any(
+                str(fc).startswith(f"{tier_cfg['id']} / ") for fc in req_checks
+            )
+            expected_checks = set(
+                tier_cfg["central_required_checks"] if is_central else tier_cfg["required_checks"]
+            )
             found_checks = set(req_checks)
 
             def _check_satisfied(expected: str) -> bool:
@@ -689,7 +715,16 @@ def audit_repository(
                 )
 
             missing = sorted(c for c in expected_checks if not _check_satisfied(c))
-            if not req_checks:
+            if not req_checks and full_prot is not None:
+                items.append(
+                    AuditItem(
+                        "branch-protection",
+                        f"Branch protection on {branch}",
+                        "fail",
+                        f"{branch} is protected, but 0 required status checks are configured.",
+                    )
+                )
+            elif not req_checks:
                 items.append(
                     AuditItem(
                         "branch-protection",
@@ -719,37 +754,31 @@ def audit_repository(
 
             # 4b. When token can read full protection details, verify CODEOWNERS is actually enforced
             # (GitHub ignores require_code_owner_reviews when required_approving_review_count == 0).
-            try:
-                _, full_prot = github_request(
-                    "GET", f"/repos/{repo}/branches/{branch}/protection", token=token, api_base=api_base
-                )
-                if isinstance(full_prot, dict):
-                    pr_rev = full_prot.get("required_pull_request_reviews") or {}
-                    co_req = pr_rev.get("require_code_owner_reviews") is True
-                    app_cnt = int(pr_rev.get("required_approving_review_count") or 0)
-                    if co_req and app_cnt >= 1:
-                        items.append(
-                            AuditItem(
-                                "codeowner-enforcement",
-                                "CODEOWNERS review enforced (approvals >= 1)",
-                                "pass",
-                                f"require_code_owner_reviews=true and required_approving_review_count={app_cnt}.",
-                            )
+            if full_prot is not None:
+                pr_rev = full_prot.get("required_pull_request_reviews") or {}
+                co_req = pr_rev.get("require_code_owner_reviews") is True
+                app_cnt = int(pr_rev.get("required_approving_review_count") or 0)
+                if co_req and app_cnt >= 1:
+                    items.append(
+                        AuditItem(
+                            "codeowner-enforcement",
+                            "CODEOWNERS review enforced (approvals >= 1)",
+                            "pass",
+                            f"require_code_owner_reviews=true and required_approving_review_count={app_cnt}.",
                         )
-                    else:
-                        items.append(
-                            AuditItem(
-                                "codeowner-enforcement",
-                                "CODEOWNERS review enforced (approvals >= 1)",
-                                "fail",
-                                (
-                                    f"require_code_owner_reviews={co_req}, required_approving_review_count={app_cnt} "
-                                    "(GitHub ignores CODEOWNERS when required approvals is 0)."
-                                ),
-                            )
+                    )
+                else:
+                    items.append(
+                        AuditItem(
+                            "codeowner-enforcement",
+                            "CODEOWNERS review enforced (approvals >= 1)",
+                            "fail",
+                            (
+                                f"require_code_owner_reviews={co_req}, required_approving_review_count={app_cnt} "
+                                "(GitHub ignores CODEOWNERS when required approvals is 0)."
+                            ),
                         )
-            except GitHubAPIError:
-                pass
+                    )
 
             # 4c. On public repos, verify fork PR workflows require approval for all external contributors.
             if repo_data.get("private") is not True:

@@ -240,12 +240,13 @@ def provision_repository(
                 steps=steps,
             )
 
-    # Determine required status checks
-    checks = (
+    # Determine required status checks (deduplicated while preserving order)
+    raw_checks = (
         list(required_checks)
         if required_checks is not None
         else required_checks_for_tier(tier, central_gate_repo=central_gate_repo)
     )
+    checks = list(dict.fromkeys(c for c in raw_checks if c))
 
     # 3. Scaffold Dark Factory control-plane files via Pull Request
     pr_url: str | None = None
@@ -491,18 +492,19 @@ def provision_repository(
         act_status = "warn"
         act_notes.append(f"actions/permissions/workflow HTTP {exc.status} ({exc.message})")
 
-    try:
-        github_request(
-            "PUT",
-            f"/repos/{repo}/actions/permissions/fork-pr-contributor-approval",
-            token=token,
-            data={"approval_policy": "all_external_contributors"},
-            api_base=api_base,
-        )
-        act_notes.append("fork_pr_approval=all_external_contributors")
-    except GitHubAPIError as exc:
-        act_status = "warn"
-        act_notes.append(f"fork-pr-contributor-approval HTTP {exc.status} ({exc.message})")
+    if not repo_is_private:
+        try:
+            github_request(
+                "PUT",
+                f"/repos/{repo}/actions/permissions/fork-pr-contributor-approval",
+                token=token,
+                data={"approval_policy": "all_external_contributors"},
+                api_base=api_base,
+            )
+            act_notes.append("fork_pr_approval=all_external_contributors")
+        except GitHubAPIError as exc:
+            act_status = "warn"
+            act_notes.append(f"fork-pr-contributor-approval HTTP {exc.status} ({exc.message})")
 
     steps.append(
         ProvisionStep(
@@ -517,14 +519,14 @@ def provision_repository(
     if required_approvals < 0:
         raise ValueError("required_approvals must be >= 0")
     protection_body = {
-        "required_status_checks": {"strict": True, "contexts": checks},
+        "required_status_checks": {"strict": True, "contexts": checks} if checks else None,
         "enforce_admins": True,
         "required_linear_history": True,
         "required_pull_request_reviews": {
             "required_approving_review_count": int(required_approvals),
             "dismiss_stale_reviews": True,
             "require_code_owner_reviews": True,
-            "require_last_push_approval": int(required_approvals) >= 1,
+            "require_last_push_approval": int(required_approvals) >= 1 and len(owners) >= 2,
         },
         "restrictions": None,
         "allow_force_pushes": False,
@@ -642,7 +644,7 @@ def provision_repository(
         issues: list[str] = []
         got_checks: list[str] = []
         got_approvals = 0
-        expected_sorted = sorted(checks)
+        expected_sorted = sorted(set(checks))
         for attempt in range(3):
             _, rb_repo = github_request(
                 "GET", f"/repos/{repo}", token=token, api_base=api_base
@@ -671,14 +673,14 @@ def provision_repository(
                     issues.append(
                         f"required_approving_review_count={got_approvals} < expected {required_approvals}"
                     )
-                if not (
+                if expected_sorted and not (
                     isinstance(rb_prot, dict)
                     and (rb_prot.get("required_status_checks") or {}).get("strict") is True
                 ):
                     issues.append("strict status checks not enabled")
-                got_checks = sorted(
+                got_checks = sorted(set(
                     (rb_prot.get("required_status_checks") or {}).get("contexts") or []
-                ) if isinstance(rb_prot, dict) else []
+                )) if isinstance(rb_prot, dict) else []
                 if got_checks != expected_sorted:
                     issues.append(f"checks mismatch (got {len(got_checks)}, expected {len(expected_sorted)})")
             if isinstance(rb_repo, dict) and rb_repo.get("private") is not True:

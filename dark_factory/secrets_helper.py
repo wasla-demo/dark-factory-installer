@@ -33,17 +33,18 @@ def check_gh_auth() -> dict[str, Any]:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        timeout=10,
         check=False,
     )
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    accounts = re.findall(r"account\s+([A-Za-z0-9-]+)", combined)
+    accounts = re.findall(r"Logged in to github\.com account\s+([A-Za-z0-9-]+)", combined)
     seen: list[str] = []
     for acct in accounts:
         if acct not in seen:
             seen.append(acct)
     return {
         "installed": True,
-        "authenticated": proc.returncode == 0 or bool(seen),
+        "authenticated": bool(seen) and (proc.returncode == 0 or "Logged in to github.com" in combined),
         "accounts": seen,
         "detail": (
             f"Authenticated as: {', '.join(seen)}"
@@ -62,6 +63,24 @@ def _validate_target(repo: str, name: str) -> None:
         )
 
 
+def _ensure_repo_environment(repo: str, env_name: str) -> None:
+    """Best-effort idempotent creation of a GitHub Environment before setting env secrets/vars."""
+    import urllib.parse
+
+    encoded_env = urllib.parse.quote(env_name.strip(), safe="")
+    try:
+        subprocess.run(
+            ["gh", "api", "-X", "PUT", f"repos/{repo.strip()}/environments/{encoded_env}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def push_repo_secret(
     *,
     repo: str,
@@ -78,21 +97,26 @@ def push_repo_secret(
 
     cmd = ["gh", "secret", "set", name.strip(), "--repo", repo.strip()]
     if env_name and env_name.strip():
+        _ensure_repo_environment(repo, env_name)
         cmd.extend(["--env", env_name.strip()])
 
-    proc = subprocess.run(
-        cmd,
-        input=value,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
-    target = f"{repo.strip()} (env: {env_name.strip()})" if env_name else repo.strip()
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=value,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, "gh secret set timed out."
+    target = f"{repo.strip()} (env: {env_name.strip()})" if env_name and env_name.strip() else repo.strip()
     if proc.returncode == 0:
         return True, f"Updated secret {name.strip()} on {target}."
     err = (proc.stderr or proc.stdout or "").strip()
-    err = err.replace(value, "[REDACTED]")
+    err = err.replace(value, "[REDACTED]").replace(value.strip(), "[REDACTED]")
     return False, f"gh secret set failed on {target}: {err[:240]}"
 
 
@@ -127,15 +151,18 @@ def push_repo_variable(
 
 
 def _gh_api_lines(path: str, jq_expr: str, *, env: dict[str, str] | None = None) -> tuple[bool, list[str]]:
-    proc = subprocess.run(
-        ["gh", "api", path, "--jq", jq_expr],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-        timeout=8,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["gh", "api", "--paginate", path, "--jq", jq_expr],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            timeout=8,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, []
     if proc.returncode != 0:
         return False, []
     lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
@@ -167,14 +194,17 @@ def discover_org_reviewers(org: str, account_type: str = "organization") -> dict
         attempts: list[dict[str, str] | None] = [None]
         if len(raw_accounts) > 1:
             for acct in raw_accounts:
-                tok_proc = subprocess.run(
-                    ["gh", "auth", "token", "--user", acct],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
+                try:
+                    tok_proc = subprocess.run(
+                        ["gh", "auth", "token", "--user", acct],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    continue
                 tok = (tok_proc.stdout or "").strip()
                 if tok_proc.returncode == 0 and tok:
                     env_copy = dict(os.environ)
