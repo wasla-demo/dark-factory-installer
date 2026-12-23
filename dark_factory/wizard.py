@@ -18,7 +18,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from .config import CompanyProfile, ConfigStore, validate_slug
+from .config import (
+    CompanyProfile,
+    ConfigStore,
+    OrgBlueprint,
+    compute_next_step,
+    export_blueprint,
+    validate_slug,
+)
 from .github_app import (
     GITHUB_API_BASE,
     GitHubAPIError,
@@ -31,8 +38,10 @@ from .github_app import (
     mint_installation_token,
 )
 from .onboard import TIERS, audit_repository, build_scaffold_files, write_scaffold_to_directory
+from .org_bootstrap import bootstrap_organization, verify_coder_scope
 from .proof import run_security_proof
 from .provision import provision_repository, resolve_central_gate_sha
+from .secrets_helper import check_gh_auth, push_repo_secret, push_repo_variable
 
 TEMPLATE_PATH = Path(__file__).parent / "templates" / "wizard.html"
 
@@ -116,6 +125,17 @@ class WizardState:
                 r.get("full_name", "") for r in repos if isinstance(r, dict) and r.get("full_name")
             )
             profile.permissions = dict(minted.permissions)
+            profile.coder_repository_selection = minted.repository_selection
+            bp = OrgBlueprint.from_dict(profile.blueprint) if profile.blueprint else None
+            scope = verify_coder_scope(
+                profile=profile,
+                blueprint=bp,
+                repository_selection=minted.repository_selection,
+            )
+            st = dict(profile.bootstrap_state or {})
+            st["coder_ready"] = True
+            st["coder_scope_verified"] = bool(scope["passed"])
+            profile.bootstrap_state = st
 
         self.store.save_profile(profile)
         return profile
@@ -167,9 +187,24 @@ class WizardState:
                 if isinstance(r, dict) and r.get("full_name")
             )
             profile.admin_permissions = dict(minted.permissions)
+            profile.admin_repository_selection = minted.repository_selection
+            st = dict(profile.bootstrap_state or {})
+            st["admin_ready"] = True
+            st["admin_repo_selection"] = minted.repository_selection
+            profile.bootstrap_state = st
 
         self.store.save_profile(profile)
         return profile
+
+    def _manage_installation_url(
+        owner: str, account_type: str, installation_id: int | None
+    ) -> str | None:
+        if not installation_id:
+            return None
+        if account_type == "organization":
+            safe_org = urllib.parse.quote(owner.strip(), safe="")
+            return f"https://github.com/organizations/{safe_org}/settings/installations/{int(installation_id)}"
+        return f"https://github.com/settings/installations/{int(installation_id)}"
 
     def serialize_companies(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -181,6 +216,9 @@ class WizardState:
                 if p.app_slug
                 else None
             )
+            d["manage_install_url"] = WizardState._manage_installation_url(
+                p.owner, p.account_type, p.installation_id
+            )
             d["has_admin_private_key"] = self.store.has_admin_private_key(p.slug)
             d["admin_key_status"] = self.store.admin_key_status(p.slug)
             d["admin_key_exposed_in_home"] = self.store.is_admin_key_exposed_in_home(p.slug)
@@ -190,6 +228,40 @@ class WizardState:
                 if p.admin_app_slug
                 else None
             )
+            d["admin_manage_install_url"] = WizardState._manage_installation_url(
+                p.owner, p.account_type, p.admin_installation_id
+            )
+            d["next_step"] = compute_next_step(p)
+            if p.blueprint:
+                try:
+                    bp = OrgBlueprint.from_dict(p.blueprint)
+                    d["blueprint_warnings"] = bp.validate()
+                    d["needs_secrets_step"] = bp.needs_secrets_step()
+                    d["coder_scope"] = (
+                        verify_coder_scope(
+                            profile=p,
+                            blueprint=bp,
+                            repository_selection=p.coder_repository_selection,
+                        )
+                        if p.app_id and p.installation_id
+                        else None
+                    )
+                except ValueError as exc:
+                    d["blueprint_warnings"] = [str(exc)]
+                    d["needs_secrets_step"] = False
+                    d["coder_scope"] = None
+            else:
+                d["blueprint_warnings"] = []
+                d["needs_secrets_step"] = False
+                d["coder_scope"] = (
+                    verify_coder_scope(
+                        profile=p,
+                        blueprint=None,
+                        repository_selection=p.coder_repository_selection,
+                    )
+                    if p.app_id and p.installation_id
+                    else None
+                )
             out.append(d)
         return out
 
@@ -261,6 +333,22 @@ def make_handler(wizard_state: WizardState):
                 )
                 return
 
+            if parsed.path == "/api/blueprint/export":
+                slug_raw = (qs.get("company") or [""])[0]
+                if not slug_raw:
+                    self._send_json({"error": "company query parameter is required"}, status=400)
+                    return
+                try:
+                    profile = wizard_state.store.load_profile(validate_slug(slug_raw))
+                    self._send_json(export_blueprint(profile))
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/secrets/status":
+                self._send_json(check_gh_auth())
+                return
+
             if parsed.path == "/callback/manifest":
                 code = (qs.get("code") or [""])[0]
                 state = (qs.get("state") or [""])[0]
@@ -290,8 +378,9 @@ def make_handler(wizard_state: WizardState):
                         profile.admin_app_html_url = converted.get("html_url")
                         profile.admin_permissions = converted.get("permissions") or {}
                         wizard_state.store.save_profile(profile)
+                        next_step = "admin" if profile.blueprint else "onboard"
                         self._redirect(
-                            f"/?step=onboard&company={urllib.parse.quote(slug)}&admin_created=1"
+                            f"/?step={next_step}&company={urllib.parse.quote(slug)}&admin_created=1"
                         )
                     else:
                         wizard_state.store.save_private_key(slug, converted["pem"])
@@ -311,8 +400,9 @@ def make_handler(wizard_state: WizardState):
                         profile.app_html_url = converted.get("html_url")
                         profile.permissions = converted.get("permissions") or {}
                         wizard_state.store.save_profile(profile)
+                        next_step = "coder" if profile.blueprint else "install"
                         self._redirect(
-                            f"/?step=install&company={urllib.parse.quote(slug)}&created=1"
+                            f"/?step={next_step}&company={urllib.parse.quote(slug)}&created=1"
                         )
                 except Exception as exc:
                     msg = urllib.parse.quote(f"Manifest conversion failed: {exc}")
@@ -331,9 +421,10 @@ def make_handler(wizard_state: WizardState):
                     return
                 try:
                     inst_id = int(inst_raw) if inst_raw.isdigit() else None
-                    wizard_state.sync_company_installation(slug, installation_id=inst_id)
+                    profile = wizard_state.sync_company_installation(slug, installation_id=inst_id)
+                    next_step = "coder" if profile.blueprint else "verify"
                     self._redirect(
-                        f"/?step=verify&company={urllib.parse.quote(slug)}&installed=1"
+                        f"/?step={next_step}&company={urllib.parse.quote(slug)}&installed=1"
                     )
                 except Exception as exc:
                     msg = urllib.parse.quote(f"Installation sync failed: {exc}")
@@ -354,9 +445,10 @@ def make_handler(wizard_state: WizardState):
                     return
                 try:
                     inst_id = int(inst_raw) if inst_raw.isdigit() else None
-                    wizard_state.sync_admin_installation(slug, installation_id=inst_id)
+                    profile = wizard_state.sync_admin_installation(slug, installation_id=inst_id)
+                    next_step = "bootstrap" if profile.blueprint else "onboard"
                     self._redirect(
-                        f"/?step=onboard&company={urllib.parse.quote(slug)}&admin_installed=1"
+                        f"/?step={next_step}&company={urllib.parse.quote(slug)}&admin_installed=1"
                     )
                 except Exception as exc:
                     msg = urllib.parse.quote(f"Provisioner sync failed: {exc}")
@@ -377,6 +469,259 @@ def make_handler(wizard_state: WizardState):
                 body = self._read_json_body()
             except Exception as exc:
                 self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/blueprint":
+                try:
+                    slug = validate_slug(str(body.get("slug") or body.get("org_name") or ""))
+                    bp_raw = body.get("blueprint") if isinstance(body.get("blueprint"), dict) else body
+                    bp = OrgBlueprint.from_dict(bp_raw)
+                    warnings = bp.validate()
+                    try:
+                        profile = wizard_state.store.load_profile(slug)
+                    except FileNotFoundError:
+                        profile = CompanyProfile(
+                            slug=slug,
+                            owner=bp.org_name,
+                            account_type=bp.account_type,
+                        )
+                    profile.owner = bp.org_name
+                    profile.account_type = bp.account_type
+                    profile.github_plan = bp.github_plan
+                    profile.required_approvals = bp.required_approvals
+                    profile.default_codeowners = list(bp.codeowners)
+                    profile.central_gate_repo = f"{bp.org_name}/{bp.central_gate_repo_name}"
+                    profile.blueprint = bp.to_dict()
+                    st = dict(profile.bootstrap_state or {})
+                    st["blueprint_saved"] = True
+                    profile.bootstrap_state = st
+                    wizard_state.store.save_profile(profile)
+                    wizard_state.last_company = slug
+                    self._send_json(
+                        {
+                            "company": profile.to_dict(),
+                            "companies": wizard_state.serialize_companies(),
+                            "warnings": warnings,
+                            "next_step": compute_next_step(profile),
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/bootstrap-org":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    profile = wizard_state.store.load_profile(slug)
+                    if not profile.blueprint:
+                        raise ValueError("Save an Organization Blueprint in Step 1 first.")
+                    bp = OrgBlueprint.from_dict(profile.blueprint)
+                    bp.validate()
+                    admin_key, key_loc = wizard_state.store.resolve_admin_key_path(slug)
+                    if key_loc == "sealed_unreadable":
+                        raise ValueError(
+                            f"Owner Provisioner key is sealed under {wizard_state.store.sealed_admin_key_path(slug)}. "
+                            f"Run `sudo ./dark-factory bootstrap-org --company {slug}` in your terminal."
+                        )
+                    if not profile.admin_app_id or admin_key is None:
+                        raise ValueError(
+                            f"Company {slug!r} has no Owner Provisioner App yet. Complete Step 2 first."
+                        )
+                    if not profile.admin_installation_id:
+                        profile = wizard_state.sync_admin_installation(slug)
+                    if not profile.admin_installation_id:
+                        raise ValueError("Owner Provisioner App is not installed yet.")
+
+                    # Mint org-wide token (no repositories filter) so POST /orgs/{org}/repos works.
+                    minted = mint_installation_token(
+                        profile.admin_app_id,
+                        admin_key,
+                        profile.admin_installation_id,
+                        api_base=wizard_state.api_base,
+                    )
+                    report = bootstrap_organization(
+                        blueprint=bp,
+                        token=minted.token,
+                        api_base=wizard_state.api_base,
+                    )
+                    profile.central_gate_repo = report["central_gate_repo"]
+                    profile.central_gate_ref = report["central_gate_ref"]
+                    profile.admin_repository_selection = minted.repository_selection
+                    st = dict(profile.bootstrap_state or {})
+                    st["platform_gates_bootstrapped"] = bool(report["platform_gates"]["passed"])
+                    st["starter_repos_bootstrapped"] = bool(
+                        all(r["passed"] for r in report["repos"])
+                    )
+                    profile.bootstrap_state = st
+                    wizard_state.store.save_profile(profile)
+                    report["companies"] = wizard_state.serialize_companies()
+                    report["next_step"] = compute_next_step(profile)
+                    self._send_json(report)
+                except GitHubAPIError as exc:
+                    self._send_json({"error": str(exc)}, status=exc.status)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/verify-coder-scope":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    profile = wizard_state.sync_company_installation(slug)
+                    bp = OrgBlueprint.from_dict(profile.blueprint) if profile.blueprint else None
+                    scope = verify_coder_scope(
+                        profile=profile,
+                        blueprint=bp,
+                        repository_selection=profile.coder_repository_selection,
+                    )
+                    st = dict(profile.bootstrap_state or {})
+                    st["coder_scope_verified"] = bool(scope["passed"])
+                    profile.bootstrap_state = st
+                    wizard_state.store.save_profile(profile)
+                    scope["companies"] = wizard_state.serialize_companies()
+                    scope["next_step"] = compute_next_step(profile)
+                    self._send_json(scope)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/secrets/push":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    profile = wizard_state.store.load_profile(slug)
+                    if bool(body.get("mark_done")):
+                        st = dict(profile.bootstrap_state or {})
+                        st["secrets_done"] = True
+                        profile.bootstrap_state = st
+                        wizard_state.store.save_profile(profile)
+                        self._send_json(
+                            {
+                                "passed": True,
+                                "detail": "Marked Secrets step complete.",
+                                "companies": wizard_state.serialize_companies(),
+                                "next_step": compute_next_step(profile),
+                            }
+                        )
+                        return
+                    kind = str(body.get("kind", "secret")).strip().lower()
+                    repo = str(body.get("repo", "")).strip()
+                    name = str(body.get("name", "")).strip()
+                    value = str(body.get("value", ""))
+                    env_name = str(body.get("env_name", "")).strip() or None
+                    if kind == "variable":
+                        ok, detail = push_repo_variable(repo=repo, name=name, value=value)
+                    else:
+                        ok, detail = push_repo_secret(
+                            repo=repo, name=name, value=value, env_name=env_name
+                        )
+                    if ok:
+                        st = dict(profile.bootstrap_state or {})
+                        st["secrets_done"] = True
+                        profile.bootstrap_state = st
+                        wizard_state.store.save_profile(profile)
+                    self._send_json(
+                        {
+                            "passed": ok,
+                            "detail": detail,
+                            "companies": wizard_state.serialize_companies(),
+                            "next_step": compute_next_step(profile),
+                        },
+                        status=200 if ok else 400,
+                    )
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                return
+
+            if parsed.path == "/api/verify-fleet":
+                try:
+                    slug = validate_slug(str(body.get("company", "")))
+                    profile = wizard_state.store.load_profile(slug)
+                    bp = OrgBlueprint.from_dict(profile.blueprint) if profile.blueprint else None
+                    audits: list[dict[str, Any]] = []
+                    proofs: list[dict[str, Any]] = []
+                    scope_res: dict[str, Any] | None = None
+                    passed = True
+
+                    if profile.app_id and profile.installation_id and wizard_state.store.has_private_key(slug):
+                        profile = wizard_state.sync_company_installation(slug)
+                        scope_res = verify_coder_scope(
+                            profile=profile,
+                            blueprint=bp,
+                            repository_selection=profile.coder_repository_selection,
+                        )
+                        if not scope_res["passed"]:
+                            passed = False
+                        targets = (
+                            [
+                                (
+                                    f"{bp.org_name}/{s.name}",
+                                    f"{bp.org_name}/{s.name}-holdout" if s.create_holdout else None,
+                                )
+                                for s in bp.starter_repos
+                            ]
+                            if bp and bp.starter_repos
+                            else [(r, None) for r in profile.repositories[:1]]
+                        )
+                        for repo, holdout in targets:
+                            pr = run_security_proof(
+                                company=slug,
+                                app_id=profile.app_id,
+                                private_key_path=wizard_state.store.key_path(slug),
+                                installation_id=profile.installation_id,
+                                repo=repo,
+                                holdout_repo=holdout,
+                                api_base=wizard_state.api_base,
+                            )
+                            proofs.append(pr.to_dict())
+                            if not pr.passed:
+                                passed = False
+
+                    admin_key, loc = wizard_state.store.resolve_admin_key_path(slug)
+                    if (
+                        profile.admin_app_id
+                        and profile.admin_installation_id
+                        and admin_key is not None
+                        and loc != "sealed_unreadable"
+                    ):
+                        admin_tok = mint_installation_token(
+                            profile.admin_app_id,
+                            admin_key,
+                            profile.admin_installation_id,
+                            api_base=wizard_state.api_base,
+                        ).token
+                        audit_targets = (
+                            [(f"{bp.org_name}/{s.name}", s.tier) for s in bp.starter_repos]
+                            if bp and bp.starter_repos
+                            else [(r, "1") for r in profile.repositories]
+                        )
+                        for repo, tier in audit_targets:
+                            rep = audit_repository(
+                                repo=repo,
+                                token=admin_tok,
+                                tier=tier,
+                                api_base=wizard_state.api_base,
+                            )
+                            audits.append(rep.to_dict())
+                            if rep.total == 0 or rep.score < rep.total:
+                                passed = False
+
+                    st = dict(profile.bootstrap_state or {})
+                    st["fleet_verified"] = passed
+                    profile.bootstrap_state = st
+                    profile.last_proof_passed = bool(proofs and all(p["passed"] for p in proofs))
+                    profile.last_audit_passed = bool(audits and all(a["score"] == a["total"] for a in audits))
+                    wizard_state.store.save_profile(profile)
+                    self._send_json(
+                        {
+                            "passed": passed,
+                            "coder_scope": scope_res,
+                            "audits": audits,
+                            "proofs": proofs,
+                            "companies": wizard_state.serialize_companies(),
+                            "next_step": compute_next_step(profile),
+                        }
+                    )
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=400)
                 return
 
             if parsed.path == "/api/manifest/prepare":
