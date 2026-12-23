@@ -114,6 +114,43 @@ def required_checks_for_tier(
     return list(tier_cfg["required_checks"])
 
 
+def detect_repo_stack(
+    repo: str,
+    token: str,
+    *,
+    branch: str = "main",
+    api_base: str = GITHUB_API_BASE,
+) -> str:
+    """Detect a repository's primary language/stack from its root directory via GitHub API."""
+    try:
+        _, items = github_request(
+            "GET",
+            f"/repos/{repo}/contents?ref={branch}",
+            token=token,
+            api_base=api_base,
+        )
+    except GitHubAPIError:
+        return "auto"
+    if not isinstance(items, list):
+        return "auto"
+    names = {
+        str(entry.get("name", "")).lower()
+        for entry in items
+        if isinstance(entry, dict)
+    }
+    if "cargo.toml" in names:
+        return "rust"
+    if any(n.startswith("next.config.") for n in names):
+        return "nextjs"
+    if "nest-cli.json" in names:
+        return "nestjs"
+    if "package.json" in names:
+        return "node"
+    if any(n in names for n in ("pyproject.toml", "requirements.txt", "requirements-dev.txt")):
+        return "python"
+    return "auto"
+
+
 @dataclass
 class AuditItem:
     id: str

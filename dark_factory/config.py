@@ -22,7 +22,19 @@ REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$")
 VALID_TIERS = ("1", "2", "3")
 VALID_VISIBILITIES = ("public", "private")
 VALID_PLANS = ("free", "team")
-VALID_TEMPLATES = ("empty-hardened", "static-site-tier3", "python-fastapi-tier1")
+VALID_TEMPLATES = (
+    "empty-hardened",
+    "rust-axum",
+    "nestjs-api",
+    "nextjs-app",
+    "node-ts",
+    "python-fastapi",
+    "static-site",
+    # Backward-compatible aliases for existing Blueprint JSON files
+    "python-fastapi-tier1",
+    "static-site-tier3",
+)
+VALID_STACKS = ("auto", "rust", "node", "nextjs", "nestjs", "python", "custom")
 DEFAULT_SEALED_ADMIN_ROOT = Path("/etc/dark-factory")
 
 
@@ -42,6 +54,7 @@ class StarterRepoSpec:
     visibility: str = "public"
     create_holdout: bool = False
     template: str = "empty-hardened"
+    stack: str = "auto"
     description: str = ""
 
     def to_dict(self) -> dict[str, Any]:
