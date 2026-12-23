@@ -40,6 +40,7 @@ from .github_app import (
 )
 from .onboard import TIERS, audit_repository, build_scaffold_files, write_scaffold_to_directory
 from .org_bootstrap import bootstrap_organization, verify_coder_scope
+from .projects import audit_org_security_posture
 from .proof import run_security_proof
 from .provision import provision_repository, resolve_central_gate_sha
 from .secrets_helper import check_gh_auth, discover_org_reviewers, push_repo_secret, push_repo_variable
@@ -564,6 +565,11 @@ def make_handler(wizard_state: WizardState):
                     st["starter_repos_bootstrapped"] = bool(
                         all(r["passed"] for r in report["repos"])
                     )
+                    proj_board = report.get("project_board") or {}
+                    if proj_board.get("project_url"):
+                        st["project_url"] = proj_board["project_url"]
+                    if proj_board.get("project_number") is not None:
+                        st["project_number"] = proj_board["project_number"]
                     profile.bootstrap_state = st
                     wizard_state.store.save_profile(profile)
                     report["companies"] = wizard_state.serialize_companies()
@@ -717,6 +723,7 @@ def make_handler(wizard_state: WizardState):
                     bp = OrgBlueprint.from_dict(profile.blueprint) if profile.blueprint else None
                     audits: list[dict[str, Any]] = []
                     proofs: list[dict[str, Any]] = []
+                    org_posture: dict[str, Any] | None = None
                     scope_res: dict[str, Any] | None = None
                     passed = True
 
@@ -782,6 +789,12 @@ def make_handler(wizard_state: WizardState):
                             audits.append(rep.to_dict())
                             if rep.total == 0 or rep.score < rep.total:
                                 passed = False
+                        org_posture = audit_org_security_posture(
+                            org=profile.owner,
+                            token=admin_tok,
+                            account_type=profile.account_type,
+                            api_base=wizard_state.api_base,
+                        )
 
                     st = dict(profile.bootstrap_state or {})
                     st["fleet_verified"] = passed
@@ -795,6 +808,8 @@ def make_handler(wizard_state: WizardState):
                             "coder_scope": scope_res,
                             "audits": audits,
                             "proofs": proofs,
+                            "org_posture": org_posture,
+                            "project_url": (profile.bootstrap_state or {}).get("project_url"),
                             "companies": wizard_state.serialize_companies(),
                             "next_step": compute_next_step(profile),
                         }

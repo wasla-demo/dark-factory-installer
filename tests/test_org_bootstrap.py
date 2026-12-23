@@ -284,7 +284,8 @@ class TestOrgBootstrapAndScope(unittest.TestCase):
         )
         with mock.patch("dark_factory.org_bootstrap.github_request", side_effect=mock_gh.request), \
              mock.patch("dark_factory.provision.github_request", side_effect=mock_gh.request), \
-             mock.patch("dark_factory.labels.github_request", side_effect=lambda m, p, **kw: (200, [] if m == "GET" else {})):
+             mock.patch("dark_factory.labels.github_request", side_effect=lambda m, p, **kw: (200, [] if m == "GET" else {})), \
+             mock.patch("dark_factory.projects.github_request", side_effect=lambda m, p, **kw: (200, [] if m == "GET" else {})):
             first = bootstrap_organization(blueprint=bp, token="tok")
             self.assertTrue(first["passed"], first)
             self.assertEqual(len(first["central_gate_ref"]), 40)
@@ -746,7 +747,8 @@ class TestEnterpriseGovernanceAndLabels(unittest.TestCase):
         )
         with mock.patch("dark_factory.org_bootstrap.github_request", side_effect=gh.request), \
              mock.patch("dark_factory.provision.github_request", side_effect=gh.request), \
-             mock.patch("dark_factory.labels.github_request", side_effect=lambda m, p, **kw: (200, [] if m == "GET" else {})):
+             mock.patch("dark_factory.labels.github_request", side_effect=lambda m, p, **kw: (200, [] if m == "GET" else {})), \
+             mock.patch("dark_factory.projects.github_request", side_effect=lambda m, p, **kw: (200, [] if m == "GET" else {})):
             res = bootstrap_organization(blueprint=bp, token="tok")
 
         self.assertTrue(res["passed"])
@@ -755,6 +757,152 @@ class TestEnterpriseGovernanceAndLabels(unittest.TestCase):
         prot = gh.protections["acme/api"]
         self.assertTrue(prot["required_linear_history"])
         self.assertTrue(prot["required_pull_request_reviews"]["require_last_push_approval"])
+
+
+class TestProjectsAndOrgPosture(unittest.TestCase):
+    def test_sync_repo_milestones_idempotent_and_warns_403(self) -> None:
+        from dark_factory.github_app import GitHubAPIError
+        from dark_factory.projects import sync_repo_milestones
+
+        created_titles: list[str] = []
+
+        def fake_req(method: str, path: str, *, token=None, data=None, api_base="", timeout=20):
+            if method == "GET":
+                return 200, [{"title": "Sprint 1"}]
+            if method == "POST":
+                created_titles.append(data["title"])
+                return 201, data
+            return 200, {}
+
+        with mock.patch("dark_factory.projects.github_request", side_effect=fake_req):
+            res = sync_repo_milestones(repo="acme/api", token="tok")
+        self.assertEqual(res["status"], "pass")
+        self.assertEqual(created_titles, ["Backlog"])
+
+        def forbidden(*args, **kwargs):
+            raise GitHubAPIError(403, "Forbidden")
+
+        with mock.patch("dark_factory.projects.github_request", side_effect=forbidden):
+            warn = sync_repo_milestones(repo="acme/api", token="tok")
+        self.assertEqual(warn["status"], "warn")
+
+    def test_bootstrap_org_project_v2_create_reuse_and_403_warn(self) -> None:
+        from dark_factory.github_app import GitHubAPIError
+        from dark_factory.projects import bootstrap_org_project_v2
+
+        created_fields: list[str] = []
+
+        def fake_create(method: str, url: str, *, token=None, data=None, api_base="", timeout=20):
+            q = data["query"]
+            if "projectsV2(" in q:
+                return 200, {"data": {"organization": {"id": "ORG1", "projectsV2": {"nodes": []}}}}
+            if "createProjectV2(" in q:
+                return 200, {
+                    "data": {
+                        "createProjectV2": {
+                            "projectV2": {
+                                "id": "PROJ1",
+                                "number": 3,
+                                "title": "Engineering & AI Delivery",
+                                "url": "https://github.com/orgs/acme/projects/3",
+                                "fields": {"nodes": [{"id": "F1", "name": "Status"}]},
+                            }
+                        }
+                    }
+                }
+            if "createProjectV2Field(" in q:
+                created_fields.append(data["variables"]["name"])
+                return 200, {"data": {"createProjectV2Field": {"projectV2Field": {"id": "FX"}}}}
+            return 200, {}
+
+        with mock.patch("dark_factory.projects.github_request", side_effect=fake_create):
+            res = bootstrap_org_project_v2(org="acme", token="tok")
+        self.assertEqual(res["status"], "pass")
+        self.assertTrue(res["created"])
+        self.assertEqual(res["project_number"], 3)
+        self.assertEqual(created_fields, ["Priority", "Owner Type"])
+
+        # Reuse existing project idempotently
+        def fake_reuse(method: str, url: str, *, token=None, data=None, api_base="", timeout=20):
+            return 200, {
+                "data": {
+                    "organization": {
+                        "id": "ORG1",
+                        "projectsV2": {
+                            "nodes": [
+                                {
+                                    "id": "PROJ1",
+                                    "number": 3,
+                                    "title": "Engineering & AI Delivery",
+                                    "url": "https://github.com/orgs/acme/projects/3",
+                                    "fields": {"nodes": [{"name": "Status"}, {"name": "Priority"}, {"name": "Owner Type"}]},
+                                }
+                            ]
+                        },
+                    }
+                }
+            }
+
+        with mock.patch("dark_factory.projects.github_request", side_effect=fake_reuse):
+            reused = bootstrap_org_project_v2(org="acme", token="tok")
+        self.assertEqual(reused["status"], "pass")
+        self.assertFalse(reused["created"])
+
+        # Graceful warn on 403
+        def forbidden(*args, **kwargs):
+            raise GitHubAPIError(403, "Resource not accessible by integration")
+
+        with mock.patch("dark_factory.projects.github_request", side_effect=forbidden):
+            warn = bootstrap_org_project_v2(org="acme", token="tok")
+        self.assertEqual(warn["status"], "warn")
+
+    def test_audit_org_security_posture_flags_and_passes(self) -> None:
+        from dark_factory.projects import audit_org_security_posture
+
+        with mock.patch(
+            "dark_factory.projects.github_request",
+            return_value=(200, {
+                "two_factor_requirement_enabled": False,
+                "default_repository_permission": "write",
+                "members_can_create_public_repositories": True,
+            }),
+        ):
+            bad = audit_org_security_posture(org="acme", token="tok")
+        statuses = {i["id"]: i["status"] for i in bad["items"]}
+        self.assertEqual(statuses["org-2fa"], "warn")
+        self.assertEqual(statuses["org-default-perm"], "warn")
+        self.assertEqual(statuses["org-public-repo-creation"], "warn")
+
+        with mock.patch(
+            "dark_factory.projects.github_request",
+            return_value=(200, {
+                "two_factor_requirement_enabled": True,
+                "default_repository_permission": "read",
+                "members_can_create_public_repositories": False,
+            }),
+        ):
+            good = audit_org_security_posture(org="acme", token="tok")
+        self.assertTrue(all(i["status"] == "pass" for i in good["items"]))
+
+    def test_project_sync_caller_and_uninstall_parity(self) -> None:
+        from dark_factory.uninstall import DARK_FACTORY_MANAGED_FILES
+
+        sha = "e" * 40
+        spec = StarterRepoSpec(name="svc", tier="2", visibility="public", template="node-ts")
+        files = render_starter_app_files(
+            org="acme",
+            spec=spec,
+            codeowners=["@alice", "@bob"],
+            central_gate_repo="acme/platform-gates",
+            central_gate_ref=sha,
+            project_url="https://github.com/orgs/acme/projects/1",
+        )
+        self.assertIn(".github/workflows/project-sync.yml", files)
+        wf = files[".github/workflows/project-sync.yml"]
+        self.assertIn(f"project-sync.yml@{sha}", wf)
+        self.assertNotIn("secrets: inherit", wf)
+        self.assertNotIn("pull_request_target", wf)
+        self.assertIn(".github/workflows/project-sync.yml", DARK_FACTORY_MANAGED_FILES)
 
 
 if __name__ == "__main__":

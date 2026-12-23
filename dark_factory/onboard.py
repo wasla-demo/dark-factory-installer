@@ -782,6 +782,49 @@ def audit_repository(
             )
         )
 
+    # 4d. Non-breaking enterprise governance checks (squash-only merges & labels)
+    if "allow_squash_merge" in repo_data and "allow_merge_commit" in repo_data:
+        sq_ok = repo_data.get("allow_squash_merge") is True and repo_data.get("allow_merge_commit") is False
+        items.append(
+            AuditItem(
+                "squash-only-merges",
+                "Squash-only merge policy",
+                "pass" if sq_ok else "info",
+                (
+                    "allow_squash_merge=true, allow_merge_commit=false."
+                    if sq_ok
+                    else "Merge commits still enabled — re-run provision to enforce squash-only linear history."
+                ),
+            )
+        )
+    try:
+        _, lbl_data = github_request(
+            "GET", f"/repos/{repo}/labels?per_page=100", token=token, api_base=api_base
+        )
+        if isinstance(lbl_data, list):
+            names = {str(lb.get("name", "")).lower() for lb in lbl_data if isinstance(lb, dict)}
+            sentinels = {"ai/ready", "type/security", "override/allow-large-pr"}
+            if sentinels.issubset(names):
+                items.append(
+                    AuditItem(
+                        "enterprise-labels",
+                        "Enterprise label taxonomy",
+                        "pass",
+                        f"Enterprise labels present ({len(names)} total labels).",
+                    )
+                )
+            else:
+                items.append(
+                    AuditItem(
+                        "enterprise-labels",
+                        "Enterprise label taxonomy",
+                        "info",
+                        f"Missing sentinel labels: {', '.join(sorted(sentinels - names))}.",
+                    )
+                )
+    except GitHubAPIError:
+        pass
+
     scorable = [i for i in items if i.status != "info"]
     score = sum(1 for i in scorable if i.status == "pass")
     return RepoAuditReport(
