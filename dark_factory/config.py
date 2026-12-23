@@ -11,6 +11,7 @@ import json
 import os
 import pwd
 import re
+import shutil
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -486,3 +487,102 @@ class ConfigStore:
                 except (OSError, json.JSONDecodeError, TypeError):
                     continue
         return profiles
+
+    def delete_company(self, slug: str) -> dict[str, Any]:
+        """Safely delete ~/.config/dark-factory/companies/<slug>/ and flag sealed keys if present."""
+        cleaned = validate_slug(slug)
+        cdir = self.company_dir(cleaned)
+        removed_home_dir = False
+        if cdir.exists():
+            resolved_parent = cdir.resolve().parent
+            expected_parent = self.companies_dir.resolve()
+            if resolved_parent != expected_parent:
+                raise ValueError(f"Refusing to delete unexpected path: {cdir}")
+            shutil.rmtree(cdir)
+            removed_home_dir = True
+
+        sealed_dir = self.sealed_admin_key_path(cleaned).parent
+        sealed_cleanup_command: str | None = None
+        try:
+            if sealed_dir.exists():
+                sealed_cleanup_command = f"sudo rm -rf {sealed_dir}"
+        except PermissionError:
+            sealed_cleanup_command = f"sudo rm -rf {sealed_dir}"
+
+        return {
+            "removed_home_dir": removed_home_dir,
+            "home_dir": str(cdir),
+            "sealed_cleanup_command": sealed_cleanup_command,
+        }
+
+    def retired_apps_path(self) -> Path:
+        return self.root / "retired-app-names.json"
+
+    def load_retired_app_names(self) -> list[str]:
+        path = self.retired_apps_path()
+        if not path.is_file():
+            return []
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return sorted({str(x).strip().lower() for x in data if str(x).strip()})
+        except (OSError, json.JSONDecodeError):
+            pass
+        return []
+
+    def record_retired_app_names(self, names: list[str]) -> None:
+        cleaned = {str(n).strip().lower() for n in names if n and str(n).strip()}
+        if not cleaned:
+            return
+        merged = sorted(set(self.load_retired_app_names()) | cleaned)
+        self._ensure_dir(self.root)
+        target = self.retired_apps_path()
+        tmp = self.root / ".retired-app-names.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(merged, fh, indent=2)
+                fh.write("\n")
+        except Exception:
+            if tmp.exists():
+                tmp.unlink()
+            raise
+        os.replace(tmp, target)
+        os.chmod(target, 0o600)
+        self._chown_to_sudo_owner(target)
+
+    def choose_available_app_name(self, base_name: str) -> str:
+        retired = set(self.load_retired_app_names())
+        candidate = base_name.strip()
+        if candidate.lower() not in retired:
+            return candidate
+        idx = 2
+        while f"{candidate}-{idx}".lower() in retired:
+            idx += 1
+        return f"{candidate}-{idx}"
+
+    def unretire_app_names(self, names: list[str]) -> None:
+        """Remove confirmed-deleted App slugs from retired-app-names.json so they can be reused."""
+        to_remove = {str(n).strip().lower() for n in names if n and str(n).strip()}
+        if not to_remove:
+            return
+        remaining = [n for n in self.load_retired_app_names() if n not in to_remove]
+        target = self.retired_apps_path()
+        if not remaining:
+            if target.exists():
+                target.unlink()
+            return
+        self._ensure_dir(self.root)
+        tmp = self.root / ".retired-app-names.json.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(remaining, fh, indent=2)
+                fh.write("\n")
+        except Exception:
+            if tmp.exists():
+                tmp.unlink()
+            raise
+        os.replace(tmp, target)
+        os.chmod(target, 0o600)
+        self._chown_to_sudo_owner(target)

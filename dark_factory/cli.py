@@ -21,6 +21,7 @@ from .onboard import TIERS, audit_repository, build_scaffold_files, write_scaffo
 from .org_bootstrap import bootstrap_organization, verify_coder_scope
 from .proof import run_security_proof
 from .provision import provision_repository, resolve_central_gate_sha
+from .uninstall import build_uninstall_preview, execute_uninstall
 from .wizard import create_server
 
 
@@ -649,6 +650,66 @@ def _cmd_verify_fleet(args: argparse.Namespace, store: ConfigStore) -> int:
     return 0 if passed else 1
 
 
+def _cmd_uninstall(args: argparse.Namespace, store: ConfigStore) -> int:
+    """Safely uninstall Dark Factory from selected repos or an entire organization/company."""
+    cleaned = validate_slug(args.company)
+    explicit_key = Path(args.admin_key_file).expanduser() if args.admin_key_file else None
+    preview = build_uninstall_preview(
+        store=store,
+        slug=cleaned,
+        mode=args.mode,
+        selected_repos=args.repo,
+        delete_repos=args.delete_repo,
+        remove_files=not args.keep_files,
+        revert_settings=not args.keep_settings,
+        delete_local_profile=not args.keep_local,
+        explicit_admin_key=explicit_key,
+    )
+    if args.dry_run:
+        if args.json:
+            print(json.dumps(preview, indent=2))
+        else:
+            print(f"Dark Factory Uninstall Preview — {cleaned} (mode={args.mode})")
+            for r in preview["repos"]:
+                if r["selected"]:
+                    print(f"  - [{r['action'].upper()}] {r['repo']} ({r['role']})")
+            for a in preview["apps_to_uninstall"]:
+                print(f"  - [UNINSTALL APP] {a['role']}: {a['app_slug'] or a['app_id']}")
+            if preview["delete_local_profile"]:
+                print(f"  - [DELETE LOCAL] {preview['local_home_dir']}")
+        return 0
+
+    if not args.yes:
+        typed = input(f"Type exact company slug '{cleaned}' to confirm uninstall: ").strip()
+    else:
+        typed = cleaned
+    report = execute_uninstall(
+        store=store,
+        slug=cleaned,
+        confirm_slug=typed,
+        mode=args.mode,
+        selected_repos=args.repo,
+        delete_repos=args.delete_repo,
+        remove_files=not args.keep_files,
+        revert_settings=not args.keep_settings,
+        delete_local_profile=not args.keep_local,
+        explicit_admin_key=explicit_key,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"Dark Factory Uninstall — {cleaned} (mode={args.mode})")
+        for s in report["steps"]:
+            icon = {"pass": "✓", "fail": "✗", "warn": "!", "skip": "-"}.get(s["status"], "?")
+            print(f"  [{icon}] {s['title']}: {s['detail']}")
+        if report["manual_followup_links"]:
+            print("\nManual follow-up links:")
+            for lk in report["manual_followup_links"]:
+                print(f"  - {lk['label']}: {lk['url']}")
+        print("\nRESULT:", "PASS" if report["passed"] else "FAIL")
+    return 0 if report["passed"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dark-factory",
@@ -795,6 +856,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_vf.add_argument("--company", required=True)
     p_vf.add_argument("--json", action="store_true")
     p_vf.set_defaults(func=_cmd_verify_fleet)
+
+    p_un = sub.add_parser(
+        "uninstall",
+        help="Safely uninstall Dark Factory from selected repos or an entire organization/company.",
+    )
+    p_un.add_argument("--company", required=True)
+    p_un.add_argument("--mode", choices=["selected", "full"], default="full")
+    p_un.add_argument("--repo", action="append", help="Selected repo (owner/repo) to uninstall (repeatable).")
+    p_un.add_argument("--delete-repo", action="append", help="Repo (owner/repo) to permanently delete instead of reverting.")
+    p_un.add_argument("--keep-files", action="store_true", help="Do not remove Dark Factory files from repos.")
+    p_un.add_argument("--keep-settings", action="store_true", help="Do not revert repository/Actions settings.")
+    p_un.add_argument("--keep-local", action="store_true", help="Keep local profile & keys in ~/.config/dark-factory.")
+    p_un.add_argument("--admin-key-file", help="Optional explicit admin PEM path.")
+    p_un.add_argument("--dry-run", action="store_true", help="Preview uninstall plan without making changes.")
+    p_un.add_argument("--yes", action="store_true", help="Skip interactive confirmation prompt.")
+    p_un.add_argument("--json", action="store_true")
+    p_un.set_defaults(func=_cmd_uninstall)
 
     return parser
 

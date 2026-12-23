@@ -117,3 +117,35 @@ def push_repo_variable(
         return True, f"Updated variable {name.strip()} on {repo.strip()}."
     err = (proc.stderr or proc.stdout or "").strip()
     return False, f"gh variable set failed on {repo.strip()}: {err[:240]}"
+
+
+def delete_repo_secret(
+    *,
+    repo: str,
+    name: str,
+    env_name: str | None = None,
+) -> tuple[bool, str]:
+    """Delete a GitHub Actions secret via `gh secret delete` (idempotent on 404/not found)."""
+    _validate_target(repo, name)
+    if shutil.which("gh") is None:
+        return False, "gh CLI is not installed."
+
+    cmd = ["gh", "secret", "delete", name.strip(), "--repo", repo.strip()]
+    if env_name and env_name.strip():
+        cmd.extend(["--env", env_name.strip()])
+
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    target = f"{repo.strip()} (env: {env_name.strip()})" if env_name else repo.strip()
+    if proc.returncode == 0:
+        return True, f"Deleted secret {name.strip()} from {target}."
+    combined = ((proc.stderr or "") + " " + (proc.stdout or "")).strip()
+    lowered = combined.lower()
+    if "not found" in lowered or "404" in lowered:
+        return True, f"Secret {name.strip()} was already absent on {target}."
+    return False, f"gh secret delete failed on {target}: {combined[:240]}"

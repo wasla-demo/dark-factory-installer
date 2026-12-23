@@ -412,12 +412,27 @@ def bootstrap_platform_gates(
         scaffold_mode="skip",
         api_base=api_base,
     )
+    access_level_warning: str | None = None
+    if blueprint.account_type == "organization" and blueprint.central_gate_visibility == "private":
+        try:
+            github_request(
+                "PUT",
+                f"/repos/{full_repo}/actions/permissions/access",
+                token=token,
+                data={"access_level": "organization"},
+                api_base=api_base,
+            )
+        except GitHubAPIError as exc:
+            access_level_warning = (
+                f"Could not set Actions access_level=organization on {full_repo}: HTTP {exc.status} ({exc.message})"
+            )
     return {
         "repo": full_repo,
         "branch": branch,
         "created": created,
         "committed": committed,
         "commit_sha": commit_sha,
+        "access_level_warning": access_level_warning,
         "passed": bool(prov.passed),
         "provision": prov.to_dict(),
     }
