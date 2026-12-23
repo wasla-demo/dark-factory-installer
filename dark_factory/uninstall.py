@@ -28,6 +28,7 @@ from .secrets_helper import check_gh_auth, delete_repo_secret
 DARK_FACTORY_MANAGED_FILES: tuple[str, ...] = (
     ".github/workflows/dark-factory-security.yml",
     ".github/workflows/pr-governance.yml",
+    ".github/workflows/project-sync.yml",
     ".github/workflows/deploy.yml",
     ".github/dependabot.yml",
     ".github/release.yml",
@@ -560,6 +561,15 @@ def build_uninstall_preview(
                 {
                     "label": "Revoke unused Fine-Grained PATs (e.g. HOLDOUT_TOKEN)",
                     "url": "https://github.com/settings/personal-access-tokens",
+                    "copy_text": "",
+                }
+            )
+        proj_url = str((profile.bootstrap_state or {}).get("project_url") or "").strip()
+        if proj_url:
+            followup_links.append(
+                {
+                    "label": "Delete Org Project v2 Board",
+                    "url": proj_url.rstrip("/") + "/settings",
                     "copy_text": "",
                 }
             )

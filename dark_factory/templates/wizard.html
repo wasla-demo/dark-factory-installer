@@ -385,7 +385,15 @@
             </label>
             <label style="display:flex;align-items:center;gap:8px;margin:0;color:var(--text);font-size:13px;cursor:pointer;">
               <input type="checkbox" id="bCreateDotGithub" checked style="width:auto;" />
-              Create Org <code>.github</code> Repo (Issue Forms, PR Template, SECURITY.md)
+              <span>Create Org <code>.github</code> Repo (Issue Forms, PR Template, SECURITY.md)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;margin:0;color:var(--text);font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="bEnableProjectBoard" checked style="width:auto;" />
+              <span>Create Org GitHub Project v2 Board (Kanban + AI Queue)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;margin:0;color:var(--text);font-size:13px;cursor:pointer;">
+              <input type="checkbox" id="bEnableMilestones" checked style="width:auto;" />
+              <span>Create Default Sprint Milestones (<code>Sprint 1</code>, <code>Backlog</code>)</span>
             </label>
             <div style="display:flex;align-items:center;gap:8px;">
               <label for="bMaxPrLines" style="margin:0;white-space:nowrap;">Max PR Lines Cap</label>
@@ -969,6 +977,8 @@ function collectBlueprint() {
     enable_pr_governance: document.getElementById('bEnablePrGov').checked,
     enable_enterprise_labels: document.getElementById('bEnableLabels').checked,
     create_org_dot_github: document.getElementById('bCreateDotGithub').checked,
+    enable_project_board: document.getElementById('bEnableProjectBoard').checked,
+    enable_milestones: document.getElementById('bEnableMilestones').checked,
     max_pr_lines: parseInt(document.getElementById('bMaxPrLines').value || '800', 10),
     starter_repos: STARTER_REPOS.filter(r => r.name && r.name.trim()),
   };
@@ -1015,6 +1025,8 @@ function startNewOrg() {
   document.getElementById('bEnablePrGov').checked = true;
   document.getElementById('bEnableLabels').checked = true;
   document.getElementById('bCreateDotGithub').checked = true;
+  document.getElementById('bEnableProjectBoard').checked = true;
+  document.getElementById('bEnableMilestones').checked = true;
   document.getElementById('bMaxPrLines').value = '800';
   onDeployProviderChange();
   STARTER_REPOS = [];
@@ -1065,6 +1077,8 @@ function selectCompany(slug) {
   document.getElementById('bEnablePrGov').checked = bp.enable_pr_governance !== false;
   document.getElementById('bEnableLabels').checked = bp.enable_enterprise_labels !== false;
   document.getElementById('bCreateDotGithub').checked = bp.create_org_dot_github !== false;
+  document.getElementById('bEnableProjectBoard').checked = bp.enable_project_board !== false;
+  document.getElementById('bEnableMilestones').checked = bp.enable_milestones !== false;
   document.getElementById('bMaxPrLines').value = String(bp.max_pr_lines != null ? bp.max_pr_lines : 800);
   onDeployProviderChange();
   STARTER_REPOS = JSON.parse(JSON.stringify(bp.starter_repos || []));
@@ -1351,6 +1365,16 @@ function renderContext() {
     ));
   }
 
+  if (bp.enable_project_board !== false && ACTIVE.account_type === 'organization') {
+    const pRepo = starters.length ? `${ACTIVE.owner}/${starters[0].name}` : `${ACTIVE.owner}/<your-app>`;
+    rowsHtml.push(makeFillRow(
+      'info',
+      `PROJECT_TOKEN → ${pRepo}`,
+      'Optional token with Organization Projects write scope to enable automatic Project v2 board card movement (project-sync.yml).',
+      pRepo, 'PROJECT_TOKEN', 'secret', '', 'Optional Secret'
+    ));
+  }
+
   if (!rowsHtml.length) {
     rowsHtml.push(makeFillRow('pass', 'No extra secrets required', 'Your Blueprint has no holdout repos or deployment provider configured. You can continue straight to Step 6.', '', '', '', '', ''));
   }
@@ -1562,6 +1586,14 @@ async function runVerifyFleet() {
     (data.proofs || []).forEach(p => {
       items.push({ status: p.passed ? 'pass' : 'fail', title: `Security Proof ${p.repo}`, detail: p.passed ? '5/5 boundaries verified live.' : 'Boundary check failed.' });
     });
+    if (data.org_posture && Array.isArray(data.org_posture.items)) {
+      data.org_posture.items.forEach(it => {
+        items.push({ status: it.status || 'info', title: it.title || it.id, detail: it.detail || '' });
+      });
+    }
+    if (data.project_url) {
+      items.push({ status: 'pass', title: 'GitHub Project v2 Board', detail: data.project_url });
+    }
     renderStepsList('verifyOutput', items);
     showBanner(data.passed ? 'Fleet verification passed!' : 'Fleet verification found issues to review.', data.passed ? 'ok' : 'warn');
   } catch (err) {
@@ -1612,6 +1644,8 @@ async function importBlueprintFile(input) {
     document.getElementById('bEnablePrGov').checked = bp.enable_pr_governance !== false;
     document.getElementById('bEnableLabels').checked = bp.enable_enterprise_labels !== false;
     document.getElementById('bCreateDotGithub').checked = bp.create_org_dot_github !== false;
+    document.getElementById('bEnableProjectBoard').checked = bp.enable_project_board !== false;
+    document.getElementById('bEnableMilestones').checked = bp.enable_milestones !== false;
     document.getElementById('bMaxPrLines').value = String(bp.max_pr_lines != null ? bp.max_pr_lines : 800);
     onDeployProviderChange();
     STARTER_REPOS = bp.starter_repos || [];

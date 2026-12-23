@@ -18,6 +18,7 @@ from typing import Any
 from .config import DEPLOY_PROVIDER_CATALOG, CompanyProfile, OrgBlueprint, StarterRepoSpec
 from .github_app import FORBIDDEN_PERMISSIONS, GITHUB_API_BASE, GitHubAPIError, github_request
 from .onboard import build_scaffold_files, required_checks_for_tier
+from .projects import audit_org_security_posture, bootstrap_org_project_v2, sync_repo_milestones
 from .provision import provision_repository
 
 PLATFORM_GATES_TEMPLATE_DIR = Path(__file__).parent / "templates" / "platform_gates"
@@ -267,6 +268,35 @@ def _render_pr_governance_caller(
     )
 
 
+def _render_project_sync_caller(
+    *,
+    central_gate_repo: str,
+    central_gate_ref: str,
+    project_url: str,
+) -> str:
+    return (
+        "name: project-sync\n\n"
+        f"# GitHub Projects v2 board automation pinned to {central_gate_repo}.\n"
+        "# Gracefully no-ops if PROJECT_TOKEN is not configured yet.\n"
+        "on:\n"
+        "  issues:\n"
+        "    types: [opened, labeled, closed]\n"
+        "  pull_request:\n"
+        "    types: [opened, reopened, closed]\n\n"
+        "permissions:\n"
+        "  contents: read\n"
+        "  issues: read\n"
+        "  pull-requests: read\n\n"
+        "jobs:\n"
+        "  project-sync:\n"
+        f"    uses: {central_gate_repo}/.github/workflows/project-sync.yml@{central_gate_ref}\n"
+        "    with:\n"
+        f"      project_url: {project_url}\n"
+        "    secrets:\n"
+        "      PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}\n"
+    )
+
+
 def _render_dependabot_yml(template: str, *, has_dockerfile: bool) -> str:
     tpl = (template or "empty-hardened").strip().lower()
     ecosystems: list[tuple[str, str]] = [("github-actions", "/")]
@@ -479,6 +509,7 @@ def render_starter_app_files(
     enable_pr_governance: bool = True,
     max_pr_lines: int = 800,
     max_pr_files: int = 25,
+    project_url: str | None = None,
 ) -> dict[str, str]:
     """Render Dark Factory control-plane scaffold plus polyglot starter template files."""
     full_repo = f"{org}/{spec.name}"
@@ -741,6 +772,13 @@ def render_starter_app_files(
             central_gate_ref=central_gate_ref,
             max_lines=max_pr_lines,
             max_files=max_pr_files,
+        )
+
+    if project_url and project_url.strip():
+        files[".github/workflows/project-sync.yml"] = _render_project_sync_caller(
+            central_gate_repo=central_gate_repo,
+            central_gate_ref=central_gate_ref,
+            project_url=project_url.strip(),
         )
 
     files[".github/dependabot.yml"] = _render_dependabot_yml(
@@ -1087,6 +1125,7 @@ def bootstrap_starter_repo(
     blueprint: OrgBlueprint,
     central_gate_ref: str,
     token: str,
+    project_url: str | None = None,
     api_base: str = GITHUB_API_BASE,
 ) -> dict[str, Any]:
     """Create, seed, optionally pair with private holdout, harden, and lock a starter repo."""
@@ -1127,6 +1166,7 @@ def bootstrap_starter_repo(
         enable_pr_governance=bool(blueprint.enable_pr_governance),
         max_pr_lines=int(blueprint.max_pr_lines),
         max_pr_files=int(blueprint.max_pr_files),
+        project_url=project_url,
     )
     commit_sha, committed = commit_files_atomic(
         repo=full_repo,
@@ -1155,6 +1195,10 @@ def bootstrap_starter_repo(
         sync_labels=bool(blueprint.enable_enterprise_labels),
         api_base=api_base,
     )
+    milestones_res: dict[str, Any] | None = None
+    if blueprint.enable_milestones:
+        milestones_res = sync_repo_milestones(repo=full_repo, token=token, api_base=api_base)
+
     return {
         "repo": full_repo,
         "tier": spec.tier,
@@ -1164,6 +1208,7 @@ def bootstrap_starter_repo(
         "committed": committed,
         "commit_sha": commit_sha,
         "holdout": holdout_result,
+        "milestones": milestones_res,
         "passed": bool(prov.passed),
         "provision": prov.to_dict(),
     }
@@ -1193,6 +1238,26 @@ def bootstrap_organization(
         }
     )
 
+    project_res: dict[str, Any] | None = None
+    project_url: str | None = None
+    if blueprint.account_type == "organization" and blueprint.enable_project_board:
+        project_res = bootstrap_org_project_v2(
+            org=blueprint.org_name,
+            title=blueprint.project_board_title or "Engineering & AI Delivery",
+            token=token,
+            account_type=blueprint.account_type,
+            api_base=api_base,
+        )
+        project_url = project_res.get("project_url")
+        steps.append(
+            {
+                "id": "project-v2",
+                "title": f"Bootstrap Org Project v2 board ({blueprint.project_board_title})",
+                "status": str(project_res.get("status", "info")),
+                "detail": str(project_res.get("detail", "")),
+            }
+        )
+
     repo_results: list[dict[str, Any]] = []
     holdout_results: list[dict[str, Any]] = []
     for spec in blueprint.starter_repos:
@@ -1201,6 +1266,7 @@ def bootstrap_organization(
             blueprint=blueprint,
             central_gate_ref=central_gate_ref,
             token=token,
+            project_url=project_url,
             api_base=api_base,
         )
         repo_results.append(res)
@@ -1234,6 +1300,13 @@ def bootstrap_organization(
             }
         )
 
+    org_posture = audit_org_security_posture(
+        org=blueprint.org_name,
+        token=token,
+        account_type=blueprint.account_type,
+        api_base=api_base,
+    )
+
     passed = bool(
         gate_res["passed"]
         and (dot_github_res["passed"] if dot_github_res else True)
@@ -1246,6 +1319,8 @@ def bootstrap_organization(
         "central_gate_ref": central_gate_ref,
         "platform_gates": gate_res,
         "org_dot_github": dot_github_res,
+        "project_board": project_res,
+        "org_posture": org_posture,
         "repos": repo_results,
         "holdouts": holdout_results,
         "warnings": warnings,

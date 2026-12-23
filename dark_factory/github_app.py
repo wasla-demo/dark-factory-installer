@@ -53,6 +53,7 @@ DEFAULT_PROVISIONER_PERMISSIONS: dict[str, str] = {
     "workflows": "write",
     "pull_requests": "write",
     "issues": "write",
+    "organization_projects": "write",
     "vulnerability_alerts": "write",
     "metadata": "read",
 }

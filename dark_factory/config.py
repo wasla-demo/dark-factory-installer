@@ -265,6 +265,10 @@ class OrgBlueprint:
     create_org_dot_github: bool = True
     max_pr_lines: int = 800
     max_pr_files: int = 25
+    # Project Management & Board Automation (Release 3).
+    enable_project_board: bool = True
+    project_board_title: str = "Engineering & AI Delivery"
+    enable_milestones: bool = True
 
     def validate(self) -> list[str]:
         """Validate blueprint fields (raising ValueError on errors) and return advisory warnings."""
@@ -412,6 +416,9 @@ class OrgBlueprint:
             "create_org_dot_github": bool(self.create_org_dot_github),
             "max_pr_lines": int(self.max_pr_lines),
             "max_pr_files": int(self.max_pr_files),
+            "enable_project_board": bool(self.enable_project_board),
+            "project_board_title": (self.project_board_title or "Engineering & AI Delivery").strip(),
+            "enable_milestones": bool(self.enable_milestones),
         }
 
     @classmethod
